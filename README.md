@@ -1,3 +1,5 @@
+<img width="1370" height="914" alt="image" src="https://github.com/user-attachments/assets/47deef48-0350-495d-ad3d-398f59f627cd" />
+
 # Selangor Flood Monitoring Dashboard (GeoLibre + PostGIS + Ask Hermes)
 
 A real-time flood monitoring dashboard for **Selangor, Kuala Lumpur, and Putrajaya**, combining official JPS hydrological telemetry, Malaysian online flood news, multilingual (English, Malay, Chinese) social media reports from X, PostgreSQL/PostGIS archiving, and **Ask Hermes**—a read-only AI assistant with 14 MCP tools and interactive GeoLibre map visualizations.
