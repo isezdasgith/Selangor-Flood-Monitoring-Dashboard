@@ -1,0 +1,537 @@
+"""Database-backed feeds for the local dashboard and the public web maps."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from functools import lru_cache
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from shutil import copyfileobj
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+import gzip
+import json
+import mimetypes
+import os
+import re
+import socket
+
+import Flood_News_Collector as news
+import jps_web_relay as jps
+from hermes_chat import CHAT_PATH, MAX_BODY_BYTES, ChatError, HermesChat
+from hosted_map import JPS_LAYERS, full_hosted_project, full_web_view, hosted_project, hosted_view
+from monitoring_queries import (WATER_THRESHOLDS, VALID_VIZ_LAYERS, compare_stations, district_overview,
+                                map_visualize_action, rainfall_ranking, station_map_action,
+                                threshold_exceedance_summary, threshold_history, water_alerts_overview)
+from monitoring_store import DISTRICTS, FEEDS, MYT, clean_feed, point, source_time, station_district, utc_now, water_level_trend
+
+LOCAL_PORT = 8781
+PUBLIC_PORT = 8782
+NEWS_MAP = {'/map/flood-news.geojson': 0, '/map/flood-news-areas.geojson': 1}
+LOCAL_NEWS_MAP = {'/flood-news.geojson': 0, '/flood-news-areas.geojson': 1}
+SOCIAL_MAP = {'/map/x-flood.geojson': 0, '/map/x-flood-areas.geojson': 1}
+LOCAL_SOCIAL_MAP = {'/x-flood.geojson': 0, '/x-flood-areas.geojson': 1}
+MAP_PATHS = {f'/map/{feed}.geojson': feed for feed in JPS_LAYERS.values()}
+WEB_DASHBOARD = Path(__file__).with_name('public_dashboard.html')
+HERMES_PANEL = Path(__file__).with_name('hermes_panel.html')
+HERMES_SCRIPT = Path(__file__).with_name('hermes_panel.js')
+DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
+DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
+                         '/api/flood-reports/place', '/api/station-map-action',
+                         '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking', '/api/map-visualize'}
+LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
+                                             '/api/flood-reports', '/api/x-flood-reports'}
+DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
+WEB_CONTENT_TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm'}
+HASHED_WEB_ASSET = re.compile(r'assets/[^/]+-[A-Za-z0-9_-]{8}\.[a-z0-9]+', re.IGNORECASE)
+COMPRESSIBLE_WEB_ASSETS = {'.js', '.mjs', '.css', '.json', '.svg', '.wasm'}
+
+
+@lru_cache(maxsize=64)
+def compressed_web_asset(asset, modified_ns, size):
+    # The modification time and size invalidate cached bytes after a rebuild.
+    return gzip.compress(asset.read_bytes(), compresslevel=4, mtime=0)
+
+
+def collect_jps(store, stopped):
+    def fetch(feed, path):
+        try:
+            observed = clean_feed(feed, jps.read_jps(path))
+            store.save_feed(feed, observed, utc_now())
+            print(f'JPS {feed}: saved {len(observed)} records.', flush=True)
+        except (ValueError, OSError) as error:
+            message = str(error) if isinstance(error, ValueError) else jps.upstream_reason(error)
+            print(f'JPS {feed}: {message}. The last saved feed remains available.', flush=True)
+        except Exception as error:
+            print(f'JPS {feed}: storage failed ({type(error).__name__}). The last saved feed remains available.', flush=True)
+
+    with ThreadPoolExecutor(max_workers=len(FEEDS)) as workers:
+        while not stopped.is_set():
+            list(workers.map(lambda item: fetch(*item), FEEDS.items()))
+            stopped.wait(300)
+
+
+def history_parameters(query, default_limit=50):
+    args = parse_qs(query, max_num_fields=10)
+    lower, upper = (args.get(key, [''])[0] for key in ('start', 'end'))
+    start, end = source_time(lower), source_time(upper)
+    if (lower and start is None) or (upper and end is None) or (start and end and start >= end):
+        raise ValueError('Use valid ISO timestamps and put start before end.')
+    limit = int(args.get('limit', [default_limit])[0])
+    if not 1 <= limit <= 500:
+        raise ValueError('Choose a limit from 1 to 500.')
+    return args, start, end, limit
+
+
+def observation_window(args, default_hours):
+    now = utc_now()
+    start_text, end_text = (args.get(key, [''])[0] for key in ('start', 'end'))
+    hours = int(args.get('hours', [default_hours])[0])
+    end = source_time(end_text) if end_text else now
+    if end is None or not 1 <= hours <= 168:
+        raise ValueError('Use ISO timestamps and a window of up to 168 hours.')
+    end = min(end, now)
+    start = source_time(start_text) if start_text else end - timedelta(hours=hours)
+    if start is None or not timedelta(0) < end - start <= timedelta(days=7):
+        raise ValueError('Choose a valid observation window of up to seven days.')
+    return start, end
+
+
+class DashboardServer(ThreadingHTTPServer):
+    # GeoLibre preloads dozens of modules together on a cold browser visit.
+    request_queue_size = 128
+
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None):
+        self.store = store
+        self.collector = collector
+        self.x_collector = x_collector
+        self.jps_map = jps_map
+        self.public_base = public_base
+        self.project = hosted_project(public_base) if public_base else None
+        self.dashboard_html = None
+        if public_base:
+            self.hermes_chat = HermesChat()
+            self.web_dist = Path(os.environ.get('SELANGOR_WEB_DIST') or DEFAULT_WEB_DIST).resolve()
+            self.full_project = full_hosted_project()
+            viewer = 'https://web.geolibre.app/?' + urlencode({'url': public_base + '/project.geolibre.json', 'layout': 'viewer'})
+            local_access = ('allow="loopback-network https://web.geolibre.app; local-network-access https://web.geolibre.app"'
+                            if public_base.startswith('http://127.0.0.1:') else '')
+            self.dashboard_html = (WEB_DASHBOARD.read_text(encoding='utf-8')
+                                   .replace('__GEOLIBRE_VIEWER__', escape(viewer, quote=True))
+                                   .replace('__LOCAL_EMBED_PERMISSION__', local_access))
+        super().__init__(('127.0.0.1', port), DashboardHandler)
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def accepts_gzip(self):
+        for value in self.headers.get('Accept-Encoding', '').lower().split(','):
+            name, *parameters = (part.strip() for part in value.split(';'))
+            if name != 'gzip':
+                continue
+            quality = next((param.partition('=')[2].strip() for param in parameters if param.startswith('q=')), '1')
+            try:
+                return 0 < float(quality) <= 1
+            except ValueError:
+                return False
+        return False
+
+    def is_local(self):
+        hosts = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
+        origin = self.headers.get('Origin')
+        return (self.headers.get('Host') in hosts
+                and (origin is None or origin in jps.ORIGINS or origin in {f'http://{host}' for host in hosts}))
+
+    def send(self, status, body='', kind='text/plain; charset=utf-8', *, compress=False):
+        encoded = body.encode('utf-8')
+        self.send_response(status)
+        if compress and self.accepts_gzip():
+            encoded = gzip.compress(encoded, compresslevel=4, mtime=0)
+            self.send_header('Content-Encoding', 'gzip')
+        origin = self.headers.get('Origin')
+        if origin in jps.ORIGINS:
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS' if self.server.public_base else 'GET, POST, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers', 'Content-Type, If-None-Match, If-Modified-Since')
+            if not self.server.public_base or self.server.public_base.startswith('http://127.0.0.1:'):
+                self.send_header('Access-Control-Allow-Private-Network', 'true')
+        self.send_header('Vary', 'Origin, Accept-Encoding' if compress else 'Origin')
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(encoded)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def json(self, value, status=200, geo=False, *, compress=False):
+        self.send(status, json.dumps(value, default=lambda instant: instant.isoformat(), ensure_ascii=False),
+                  'application/geo+json' if geo else 'application/json; charset=utf-8', compress=compress)
+
+    def do_OPTIONS(self):
+        if self.server.public_base:
+            path = urlsplit(self.path).path
+            allowed = (self.headers.get('Origin') in jps.ORIGINS
+                       and (path in MAP_PATHS or path in NEWS_MAP or path in SOCIAL_MAP or path == '/project.geolibre.json'))
+        else:
+            allowed = self.is_local()
+        self.send(204 if allowed else 403)
+
+    def do_POST(self):
+        if self.server.public_base and self.path == CHAT_PATH:
+            self.post_hermes_chat()
+            return
+        if self.server.public_base or self.path != '/refresh' or not self.is_local():
+            self.send(404, 'Page not found.')
+            return
+        if self.headers.get_content_type() != 'application/json':
+            self.send(400, 'Expected application/json.')
+            return
+        try:
+            data = self.server.collector.request_refresh().result(timeout=350)
+            errors = sum(bool(source['errors']) for source in data['sources'].values())
+            self.json({'checked': data['checked'], 'source_errors': errors})
+        except Exception as error:
+            self.log_error('News refresh failed (%s)', type(error).__name__)
+            self.json({'error': 'News refresh failed.'}, status=503)
+
+    def post_hermes_chat(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= length <= MAX_BODY_BYTES:
+                raise ChatError(413, 'The conversation is too large or empty.')
+            self.connection.settimeout(5)
+            try:
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(None)
+            if self.headers.get('Origin') != self.full_web_origin():
+                raise ChatError(403, 'Open Ask Hermes from the dashboard.')
+            if self.headers.get_content_type() != 'application/json':
+                raise ChatError(415, 'Expected a JSON conversation.')
+            body = json.loads(raw)
+            self.json({'reply': self.server.hermes_chat.ask(body)})
+        except ChatError as error:
+            if error.__cause__:
+                self.log_error('Hermes gateway unavailable (%s)', type(error.__cause__).__name__)
+            self.json({'error': str(error)}, status=error.status)
+        except TimeoutError:
+            self.json({'error': 'Timed out reading the question.'}, status=408)
+        except ValueError:
+            self.json({'error': 'Invalid JSON conversation.'}, status=400)
+
+    def news_map(self, index):
+        data = self.server.store.news_state() or {'reports': {}}
+        layers = news.map_features(data['reports'].values(), self.server.collector.places.areas)
+        self.json(layers[index], geo=True)
+
+    def social_map(self, index):
+        if self.server.x_collector is None:
+            self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
+            return
+        layers = self.server.x_collector.map_layers()
+        self.json(layers[index], geo=True)
+
+    def saved_feed(self, feed):
+        saved = self.server.store.latest(feed)
+        if not saved:
+            self.json({'error': 'Waiting for the first saved feed.'}, status=503)
+        else:
+            self.json({'data': saved['payload'], 'collected_at': saved['collected_at']})
+
+    def full_web_origin(self):
+        host = self.headers.get('Host')
+        local_hosts = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
+        return f'http://{host}' if host in local_hosts else self.server.public_base
+
+    def web_asset(self, relative_path):
+        relative_path = unquote(relative_path)
+        if ('\\' in relative_path or ':' in relative_path or '\0' in relative_path
+                or any(not part or part.startswith('.') for part in relative_path.split('/'))):
+            self.send(404, 'Page not found.')
+            return
+        root = self.server.web_dist
+        asset = (root / relative_path).resolve()
+        if not asset.is_relative_to(root) or not asset.is_file():
+            self.send(404, 'Page not found.')
+            return
+        kind = WEB_CONTENT_TYPES.get(asset.suffix) or mimetypes.guess_type(asset.name)[0] or 'application/octet-stream'
+        hashed = bool(HASHED_WEB_ASSET.fullmatch(relative_path))
+        cache_control = 'public, max-age=31536000, immutable' if hashed else 'no-cache'
+        with asset.open('rb') as source:
+            stat = os.fstat(source.fileno())
+            compressible = (hashed and asset.suffix.lower() in COMPRESSIBLE_WEB_ASSETS
+                            and 1024 <= stat.st_size <= 4 * 1024 * 1024)
+            compressed = None
+            if compressible and self.accepts_gzip():
+                packed = compressed_web_asset(asset, stat.st_mtime_ns, stat.st_size)
+                if len(packed) < stat.st_size:
+                    compressed = packed
+            self.send_response(200)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(compressed) if compressed else stat.st_size))
+            if compressible:
+                self.send_header('Vary', 'Accept-Encoding')
+            if compressed:
+                self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Cache-Control', cache_control)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            try:
+                if compressed:
+                    self.wfile.write(compressed)
+                else:
+                    copyfileobj(source, self.wfile)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+    def full_get(self, path):
+        if path in ('/full', '/full/'):
+            if not (self.server.web_dist / 'index.html').is_file():
+                self.send(503, 'Build GeoLibre Web before opening this dashboard.')
+                return
+            query = urlencode({'url': self.full_web_origin() + '/full/project.geolibre.json', 'theme': 'dark'})
+            self.send_response(302)
+            self.send_header('Location', '/full/index.html?' + query)
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        resource = path.removeprefix('/full')
+        if resource == '/project.geolibre.json':
+            self.json(full_web_view(self.server.full_project, self.full_web_origin()), compress=True)
+        elif resource in FEEDS.values():
+            self.saved_feed(resource.rsplit('/', 1)[1])
+        elif resource in LOCAL_NEWS_MAP:
+            self.news_map(LOCAL_NEWS_MAP[resource])
+        elif resource in LOCAL_SOCIAL_MAP:
+            self.social_map(LOCAL_SOCIAL_MAP[resource])
+        elif resource == '/index.html' and (self.server.web_dist / 'index.html').is_file():
+            index = (self.server.web_dist / 'index.html').read_text(encoding='utf-8')
+            panel = HERMES_PANEL.read_text(encoding='utf-8').replace(
+                '__HERMES_CONFIGURED__', 'true' if self.server.hermes_chat.configured else 'false'
+            )
+            self.send(200, index.replace('</body>', panel + '\n</body>', 1), 'text/html; charset=utf-8', compress=True)
+        elif resource == '/hermes-panel.js':
+            self.send(200, HERMES_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/geolibre-runtime-config.js':
+            # GeoLibre deliberately excludes runtime config from the PWA precache.
+            config = self.server.web_dist / 'geolibre-runtime-config.js'
+            original = config.read_text(encoding='utf-8') if config.is_file() else ''
+            self.send(200, original + '\n;\n' + DASHBOARD_STARTUP.read_text(encoding='utf-8'),
+                      'text/javascript; charset=utf-8', compress=True)
+        else:
+            self.web_asset(resource[1:])
+
+    def public_get(self, path, query):
+        if path == '/':
+            self.send(200, self.server.dashboard_html, 'text/html; charset=utf-8')
+        elif path == '/full' or path.startswith('/full/'):
+            self.full_get(path)
+        elif path == '/project.geolibre.json':
+            params = parse_qs(query, max_num_fields=8)
+            focus = params.get('focus', [''])[0].split(',', 1)
+            lon, lat = point(*focus) if len(focus) == 2 else (None, None)
+            self.json(hosted_view(self.server.project, params.get('feed', [None])[0],
+                                  [lon, lat] if lon is not None else None))
+        elif path in MAP_PATHS:
+            self.json(self.server.jps_map.layers()[MAP_PATHS[path]], geo=True)
+        elif path in NEWS_MAP:
+            self.news_map(NEWS_MAP[path])
+        elif path in SOCIAL_MAP:
+            self.social_map(SOCIAL_MAP[path])
+        else:
+            self.send(404, 'Page not found.')
+
+    def local_get(self, path, query):
+        store = self.server.store
+        if path == '/' or path == '/status.json':
+            status = {'service': 'Selangor Monitoring', 'jps_feeds': {
+                feed: {'collected_at': data['collected_at'], 'rows': len(data['payload'])}
+                for feed, data in store.feeds().items()
+            }, 'flood_news_last_check': self.server.collector.snapshot()['checked']}
+            if self.server.x_collector is not None:
+                status['x_flood'] = self.server.x_collector.snapshot()
+            self.json(status)
+        elif path in FEEDS.values():
+            self.saved_feed(path.rsplit('/', 1)[1])
+        elif path in LOCAL_NEWS_MAP:
+            self.news_map(LOCAL_NEWS_MAP[path])
+        elif path in LOCAL_SOCIAL_MAP:
+            self.social_map(LOCAL_SOCIAL_MAP[path])
+        elif path == '/api/jps-stations':
+            args = parse_qs(query, max_num_fields=4)
+            text = args.get('query', [''])[0].strip()
+            metric = args.get('metric', ['water'])[0]
+            if not 1 <= len(text) <= 100 or metric not in ('water', 'rain'):
+                raise ValueError('Supply a station or district name and choose water or rain.')
+            self.json({'rows': store.find_stations(text, metric, 25)})
+        elif path == '/api/jps-water-ranking':
+            args = parse_qs(query, max_num_fields=4)
+            days = int(args.get('days', ['30'])[0])
+            limit = int(args.get('limit', ['10'])[0])
+            if not 3 <= days <= 366 or not 1 <= limit <= 20:
+                raise ValueError('Choose 3 to 366 days and 1 to 20 stations.')
+            end = utc_now().astimezone(MYT)
+            start = end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+            ranking = store.water_level_ranking(start, end, limit)
+            self.json({**ranking, 'window_start_myt': start, 'window_end_myt': end,
+                       'minimum_days_with_readings': 3, 'method': 'median of daily median water levels, in metres'})
+        elif path in ('/api/jps-history', '/api/flood-reports'):
+            args, start, end, limit = history_parameters(query)
+            if path == '/api/jps-history':
+                station = args.get('station', [''])[0].strip()
+                metric = args.get('metric', ['water'])[0]
+                if not station or len(station) > 200 or metric not in FEEDS.keys() - {'territories'}:
+                    raise ValueError('Supply a station name or code and a JPS metric.')
+                rows = store.history(station, metric, start, end, limit)
+                result = {'rows': rows}
+                if metric == 'water':
+                    result['trend_over_returned_readings'] = water_level_trend(rows)
+                self.json(result)
+            else:
+                self.json({'rows': store.reports(start, end, limit)})
+        elif path == '/api/x-flood-reports':
+            args, start, end, limit = history_parameters(query, default_limit=10)
+            if not 1 <= limit <= 30:
+                raise ValueError('Choose 1 to 30 saved social media reports.')
+            place = args.get('place', [''])[0].strip() or None
+            if place is not None and not 2 <= len(place) <= 100:
+                raise ValueError('Supply a place name between 2 and 100 characters.')
+            language = args.get('language', [''])[0].strip().lower() or None
+            if language is not None and language not in {'en', 'ms', 'zh', 'mixed'}:
+                raise ValueError('Choose language en, ms, zh or mixed.')
+            self.json({
+                'source': 'X (Social Media) · unverified',
+                'rows': store.social_reports(start, end, limit, place=place, language=language),
+            })
+        elif path in DASHBOARD_QUERY_PATHS:
+            self.dashboard_query(path, query)
+        else:
+            self.send(404, 'Page not found.')
+
+    def dashboard_query(self, path, query):
+        store = self.server.store
+        args = parse_qs(query, max_num_fields=12)
+        if path in ('/api/district-overview', '/api/threshold-history'):
+            district = station_district(args.get('district', [''])[0].strip().upper().removeprefix('WILAYAH PERSEKUTUAN '))
+            if district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur or Putrajaya.')
+            if path == '/api/district-overview':
+                limit = int(args.get('limit', ['5'])[0])
+                if not 1 <= limit <= 15:
+                    raise ValueError('Choose 1 to 15 results per section.')
+                self.json(district_overview(store, district, utc_now(), limit))
+            else:
+                level = args.get('threshold', ['warning'])[0]
+                limit = int(args.get('limit', ['10'])[0])
+                if level not in WATER_THRESHOLDS or not 1 <= limit <= 30:
+                    raise ValueError('Choose alert, warning or danger, and 1 to 30 events.')
+                start, end = observation_window(args, 24)
+                self.json(threshold_history(store, district, level, start, end, limit))
+        elif path == '/api/flood-reports/place':
+            _, start, end, limit = history_parameters(query, default_limit=10)
+            place = args.get('place', [''])[0].strip()
+            if not 2 <= len(place) <= 100 or not 1 <= limit <= 30:
+                raise ValueError('Supply a place name and choose 1 to 30 saved reports.')
+            self.json({'place': place, 'matched_by': 'saved place tags and aliases',
+                       'rows': store.reports(start, end, limit, place=place)})
+        elif path == '/api/rain-ranking':
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            period = args.get('period', ['hour'])[0].strip().lower()
+            if period not in ('hour', 'today'):
+                raise ValueError('Choose period hour or today.')
+            limit = int(args.get('limit', ['8'])[0])
+            if not 1 <= limit <= 15:
+                raise ValueError('Choose 1 to 15 ranked rainfall stations.')
+            self.json(rainfall_ranking(store, period, utc_now(), district=district, limit=limit))
+        elif path == '/api/water-alerts':
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            min_level = args.get('threshold', ['alert'])[0].strip().lower()
+            if min_level not in WATER_THRESHOLDS:
+                raise ValueError('Choose threshold alert, warning, or danger.')
+            limit = int(args.get('limit', ['15'])[0])
+            if not 1 <= limit <= 30:
+                raise ValueError('Choose 1 to 30 water alert gauges.')
+            self.json(water_alerts_overview(store, min_level, utc_now(), district=district, limit=limit))
+        elif path == '/api/threshold-ranking':
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            min_level = args.get('threshold', ['alert'])[0].strip().lower()
+            if min_level not in WATER_THRESHOLDS:
+                raise ValueError('Choose threshold alert, warning, or danger.')
+            days = int(args.get('days', ['30'])[0])
+            limit = int(args.get('limit', ['10'])[0])
+            if not 1 <= days <= 366 or not 1 <= limit <= 20:
+                raise ValueError('Choose 1 to 366 days and 1 to 20 ranked stations.')
+            end = utc_now().astimezone(MYT)
+            start = end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+            self.json(threshold_exceedance_summary(store, min_level, start, end, limit=limit, district=district))
+        elif path == '/api/map-visualize':
+            mode = args.get('mode', [''])[0].strip().lower()
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district and raw_district.upper() != 'ALL' else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            layers = [item.strip() for item in args.get('layer', []) if item.strip()]
+            if any(item not in VALID_VIZ_LAYERS for item in layers):
+                raise ValueError('Use valid layer names: ' + ', '.join(VALID_VIZ_LAYERS))
+            stations = [item.strip().upper() for item in args.get('station', []) if item.strip()]
+            if any(not re.fullmatch(r'[A-Z0-9_-]{1,40}', code) for code in stations):
+                raise ValueError('Supply valid station codes.')
+            period = args.get('period', ['hour'])[0].strip().lower()
+            min_level = args.get('threshold', ['alert'])[0].strip().lower()
+            limit = int(args.get('limit', ['5'])[0])
+            metric = args.get('metric', ['rain'])[0].strip().lower()
+            self.json(map_visualize_action(
+                mode, district=district, layers=layers, period=period, min_level=min_level,
+                limit=limit, metric=metric, stations=stations,
+            ))
+        else:
+            metric = args.get('metric', [None])[0]
+            if metric not in (None, 'water', 'rain'):
+                raise ValueError('Choose the water or rain metric.')
+            if path == '/api/compare-stations':
+                codes = list(dict.fromkeys(code.strip().upper() for code in args.get('station', [])))
+                if not 2 <= len(codes) <= 5 or any(not 1 <= len(code) <= 80 for code in codes):
+                    raise ValueError('Supply two to five exact station codes.')
+                start, end = observation_window(args, 6)
+                self.json(compare_stations(store, codes, metric or 'water', start, end))
+            else:
+                code = args.get('station', [''])[0].strip().upper()
+                if not re.fullmatch(r'[A-Z0-9_-]{1,40}', code):
+                    raise ValueError('Supply the exact JPS station code.')
+                self.json(station_map_action(store, code, metric))
+
+    def do_GET(self):
+        request = urlsplit(self.path)
+        try:
+            if self.server.public_base:
+                self.public_get(request.path, request.query)
+            elif self.is_local():
+                self.local_get(request.path, request.query)
+            else:
+                self.send(403, 'This address is for local use.')
+        except ValueError as error:
+            if request.path in LOCAL_QUERY_PATHS and not self.server.public_base:
+                self.json({'error': str(error)}, status=400)
+            else:
+                self.log_error('Map data unavailable (%s)', type(error).__name__)
+                self.json({'error': 'Map data is temporarily unavailable.'}, status=503)
+        except Exception as error:
+            self.log_error('Dashboard data unavailable (%s)', type(error).__name__)
+            self.json({'error': 'Dashboard data is temporarily unavailable.'}, status=503)

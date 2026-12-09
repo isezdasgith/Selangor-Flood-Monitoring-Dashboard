@@ -1,0 +1,144 @@
+Selangor Monitoring with PostgreSQL and PostGIS
+
+Start the combined dashboard locally
+
+1. Open this folder in File Explorer and open PowerShell in it. Close any
+   older combined dashboard launcher. Stop the separate river pilot before
+   starting the combined service so the one-time import includes its history.
+2. Start the service with .\Start_Selangor_Monitoring.cmd and enter the local
+   postgres password when asked. The default database name is exactly
+   Selangor Geolibre Dashboard. For another database, set JPS_PILOT_DATABASE_URL
+   to its PostgreSQL connection string before starting.
+   Your pilot already installed psycopg. On a fresh Python installation, first
+   install requirements.txt with that Python's `-m pip install -r requirements.txt`.
+3. In GeoLibre, install the included Selangor_Monitoring_Plugin.zip from
+   Settings > Manage Plugins > Install from file. It is version 1.9.0. Reload
+   GeoLibre or toggle the plugin if the old version is still active.
+4. Open SelangorMonitoring.geolibre. In GeoLibre Web, allow local network access
+   if the browser asks. Leave the launcher running. The existing JPS panel loads
+   saved readings from the API at http://127.0.0.1:8781/.
+5. Open http://127.0.0.1:8781/status.json to check the last saved batch for each
+   JPS feed and the last news check. The JPS panel's measurement times still
+   come from JPS. Its fetched time reflects when we saved that feed.
+
+What gets saved
+
+* The collector checks JPS about every five minutes. The database saves water
+  and rain observations, telemetry alerts, siren notifications, siren station
+  records, and the Kuala Lumpur and Putrajaya records used by the combined map.
+  Repeated polls of the same station and measurement time keep one history row.
+  Event records also use their contents to distinguish separate notifications.
+* The news collector keeps its existing source discovery and place matching.
+  It imports the existing Flood_News_Cache.json on first launch and archives
+  newly collected reports, including eligible reprints, by article URL. The map
+  keeps its original display windows of seven days for pins and 72 hours for
+  area outlines. Reports remain in the database when they age off the map.
+* The combined service uses the selangor_monitoring schema in the same database.
+  It imports existing river-pilot readings once if public.jps_river_readings is
+  present. Imported readings retain their JPS measurement times. The earlier
+  pilot did not record first collection time, so that field is blank for them.
+  Earlier measurements unavailable from the pilot or source do not appear.
+* Forecasts, TomTom traffic, and the JPS camera controls still work through
+  their existing providers in the full local GeoLibre project.
+
+Check the saved history in pgAdmin
+
+Run this in the dashboard database's Query Tool after the collector has run
+through more than one JPS update. Replace the station code if needed.
+
+    SELECT station_code, observed_at AT TIME ZONE 'Asia/Kuala_Lumpur' AS measured_myt,
+           payload ->> 'waterLevel' AS water_level_m, first_collected_at
+    FROM selangor_monitoring.jps_records
+    WHERE feed = 'water' AND upper(station_code) = 'BKLG0002L'
+    ORDER BY observed_at DESC NULLS LAST LIMIT 15;
+
+Share the web map from your laptop
+
+1. With the launcher running, open http://127.0.0.1:8782/ to preview the
+   shareable web map on this laptop. The web map includes the saved JPS and
+   news layers, district boundaries, rivers, and camera locations. Use the
+   station panel to search by name, district, or code, switch data layers, and
+   zoom to a result. Refresh reloads the map and the latest saved readings.
+   The collector continues checking its sources on its existing schedule. The full
+   local project's forecast, traffic, and custom panel stay in the local map.
+   Node.js on PATH is required for the web map to reuse the plugin's JPS renderer.
+2. For a temporary public test, install cloudflared from Cloudflare if needed.
+   Run this in a second PowerShell window and copy the HTTPS address it gives.
+
+       cloudflared tunnel --url http://127.0.0.1:8782
+
+3. Leave the tunnel running. Restart the dashboard launcher from the project
+   folder using the actual HTTPS address in place of the example address.
+
+       .\Start_Selangor_Monitoring.cmd --public-base https://your-url.trycloudflare.com
+
+4. Open the HTTPS address itself to see the map and station panel together.
+   Use Open map in a new tab for the standalone GeoLibre viewer. Test from a
+   phone on mobile data. Share the HTTPS address if the map loads and its feeds
+   refresh. Keep the laptop awake, the database running, and both windows open.
+   A Quick Tunnel is temporary. Restart the launcher with the new public address
+   if the tunnel changes it.
+
+Only port 8782 is intended for the public tunnel. It serves the published map
+and Ask Hermes when its gateway is running. Use port 8781 locally for saved feeds,
+station history, and the news refresh control. PostgreSQL stays on port 5432
+on your laptop. Anyone with the temporary public URL can view its map feeds.
+
+Connect Hermes on the same laptop
+
+Install requirements-hermes.txt in the Python environment used for the MCP
+script. Keep the combined launcher running. Add this server to the existing
+mcp_servers section in the Hermes config. Replace the paths if the dashboard
+is in a different folder or Hermes uses another Python installation.
+
+    mcp_servers:
+      selangor_monitoring:
+        command: 'C:\Users\User\AppData\Local\Programs\Python\Python313\python.exe'
+        args:
+          - 'D:\Downloads\GeoLibre\Selangor_Monitoring_Combined\services\hermes_monitoring_mcp.py'
+
+Reload Hermes and ask “Show the last five saved water levels for station
+BKLG0002L and include the measurement times in Malaysia time.” It can use the
+station_history and flood_reports tools. Both tools read the local API and
+work while the collector is running. Positioning or highlighting the web map
+from Hermes is a separate integration.
+
+Add Ask Hermes to the full web dashboard
+
+1. Start the dashboard as usual. Keep the dashboard and Cloudflare windows
+   open if using a shared URL. Ask Hermes is built into /full/.
+2. In a separate PowerShell tab, open this project folder. With the native
+   Hermes Agent CLI and Node.js installed, run this command:
+
+       node .\services\Start_Hermes_Chat.cjs
+
+3. On the first launch, choose and sign in to a tool-capable model provider
+   in the Hermes model picker. The launcher checks the monitoring tools
+   and starts the gateway. If you need to change models later, add
+   --configure-model to the last command. Keep the Hermes tab open.
+4. Reload the full dashboard and ask for the last five saved water levels
+   for station BKLG0002L. For a public session, open your tunnel URL with
+   /full/ at the end. For local use, open http://127.0.0.1:8782/full/.
+
+The chat launcher uses the MCP SDK already installed in GeoLibre-Web-Source.
+
+The gateway runs on 127.0.0.1:8643 with a separate profile under
+%LOCALAPPDATA%\SelangorDashboard\Hermes. The nine configured tools use the
+local dashboard API on 8781. Ask Hermes can find station codes, read station
+history, rank water levels, read or search saved news by place, summarize a
+district, find threshold episodes, compare station series, and show a station
+on the map. The map button opens the existing JPS station panel and zooms to
+the gauge when mapped. Water rankings use the median of daily medians over
+30 Malaysia calendar days by default and include stations with readings on
+at least three days. Threshold histories and comparisons use observations
+within a window of up to seven days.
+Visitors can chat without an account. They each start a separate conversation
+when opening the page. Visitors share two simultaneous requests and up to
+12 questions per rolling minute. The model provider configured in the private
+dashboard profile can apply its own rate limits.
+
+References
+https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
+https://geolibre.app/user-guide/embedding/
+https://hermes-agent.nousresearch.com/docs/guides/use-mcp-with-hermes
+https://hermes-agent.nousresearch.com/docs/user-guide/windows-native

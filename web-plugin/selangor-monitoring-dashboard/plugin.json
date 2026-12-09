@@ -1,0 +1,8 @@
+{
+  "id": "selangor-monitoring-dashboard",
+  "name": "Selangor Monitoring",
+  "version": "1.9.0",
+  "entry": "index.js",
+  "style": "style.css",
+  "description": "Database-backed JPS readings and flood news, cameras, forecasts and traffic controls."
+}

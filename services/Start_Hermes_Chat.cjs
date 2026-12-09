@@ -1,0 +1,196 @@
+// Start the dashboard's dedicated Hermes gateway or serve its read-only monitoring tools.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createRequire } = require('node:module');
+const { randomBytes } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { parseArgs } = require('node:util');
+
+const sourceRequire = createRequire(path.resolve(__dirname, '../../../GeoLibre-Web-Source/package.json'));
+const serverName = 'selangor_monitoring';
+const toolNames = [
+  'find_jps_stations', 'station_history', 'water_level_ranking', 'flood_reports',
+  'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
+  'show_jps_station_on_map', 'social_flood_reports',
+  'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
+];
+
+async function records(endpoint, filters) {
+  const url = new URL(endpoint, 'http://127.0.0.1:8781');
+  for (const [key, value] of Object.entries(filters)) {
+    if (value === undefined) continue;
+    for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, item);
+  }
+  const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!response.ok) throw new Error(`The local monitoring API returned HTTP ${response.status}.`);
+  const data = await response.json();
+  return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+}
+
+async function serveTools() {
+  const { McpServer } = sourceRequire('@modelcontextprotocol/sdk/server/mcp.js');
+  const { StdioServerTransport } = sourceRequire('@modelcontextprotocol/sdk/server/stdio.js');
+  const { z } = sourceRequire('zod');
+  const server = new McpServer({ name: 'Selangor Monitoring', version: '1.0.0' });
+  const timeRange = { start: z.string().optional(), end: z.string().optional() };
+  const observationWindow = { ...timeRange, hours: z.number().int().min(1).max(168).optional() };
+  const district = z.string().trim().min(1).max(40);
+  const observationMetric = z.enum(['water', 'rain']).optional();
+  const limit = z.number().int().min(1).max(50).optional();
+  server.registerTool('find_jps_stations', {
+    description: 'Find current JPS station names and codes by partial name, code or district before asking for station history.',
+    inputSchema: z.object({ query: z.string().trim().min(1).max(100), metric: z.enum(['water', 'rain']).optional() }),
+  }, (filters) => records('/api/jps-stations', filters));
+  server.registerTool('station_history', {
+    description: 'Read saved JPS station records by exact name or code. Newest observations come first. Water results include the change from the oldest to newest returned measurement. Use ISO times with +08:00.',
+    inputSchema: z.object({
+      station: z.string().trim().min(1).max(200),
+      metric: z.enum(['water', 'rain', 'alerts', 'sirens', 'sirenStations']).optional(),
+      ...timeRange,
+      limit,
+    }),
+  }, (filters) => records('/api/jps-history', filters));
+  server.registerTool('water_level_ranking', {
+    description: 'Rank all JPS stations by median water level across Malaysia calendar days. Uses a median of daily medians, includes stations with at least three days with readings, and returns actual coverage and sample counts. Defaults to the past 30 days including today.',
+    inputSchema: z.object({
+      days: z.number().int().min(3).max(366).optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+    }),
+  }, (filters) => records('/api/jps-water-ranking', filters));
+  server.registerTool('flood_reports', {
+    description: 'Read saved flood-news reports by publication time. Use ISO times with +08:00. Preserve article URLs and location precision when citing reports.',
+    inputSchema: z.object({ ...timeRange, limit: limit.default(25) }),
+  }, (filters) => records('/api/flood-reports', filters));
+  server.registerTool('district_overview', {
+    description: 'Summarize the latest saved river levels, rainfall, and recent JPS telemetry alerts for a district, Kuala Lumpur, or Putrajaya. Includes gauge threshold categories, measurement times, and counts of stale or unavailable observations.',
+    inputSchema: z.object({ district, limit: z.number().int().min(1).max(15).optional() }),
+  }, (filters) => records('/api/district-overview', filters));
+  server.registerTool('threshold_history', {
+    description: 'Find episodes during which a district water gauge was observed at or above its own alert, warning, or danger threshold. Defaults to warning over the last 24 hours. Use hours or ISO start and end with +08:00 for up to seven days. Returns evidence of crossings, first and last observed times, and peak margins.',
+    inputSchema: z.object({ district, threshold: z.enum(['alert', 'warning', 'danger']).optional(),
+      ...observationWindow, limit: z.number().int().min(1).max(30).optional() }),
+  }, (filters) => records('/api/threshold-history', filters));
+  server.registerTool('compare_station_readings', {
+    description: 'Compare two to five exact water-level or rainfall station codes across shared Malaysia time buckets. Defaults to the last six hours. Use hours or ISO start and end with +08:00 for up to seven days. Returns a table, measurement coverage, and individual station summaries.',
+    inputSchema: z.object({ stations: z.array(z.string().trim().min(1).max(80)).min(2).max(5),
+      metric: observationMetric, ...observationWindow }),
+  }, ({ stations, ...filters }) => records('/api/compare-stations', { ...filters, station: stations }));
+  server.registerTool('search_flood_reports', {
+    description: 'Find saved flood reports by tagged place name or alias before limiting results. Use ISO times with +08:00 to filter publication dates. Return the original article URLs and preserve location precision.',
+    inputSchema: z.object({ place: z.string().trim().min(2).max(100), ...timeRange,
+      limit: z.number().int().min(1).max(30).default(10) }),
+  }, (filters) => records('/api/flood-reports/place', filters));
+  server.registerTool('show_jps_station_on_map', {
+    description: 'Resolve an exact JPS station code for the Show on map button in GeoLibre. With no metric, search water and rainfall. Copy the returned map_action exactly onto its own line in the final answer so the visitor can open the station details and zoom.',
+    inputSchema: z.object({ station: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i), metric: observationMetric }),
+  }, (filters) => records('/api/station-map-action', filters));
+  server.registerTool('social_flood_reports', {
+    description: 'Read saved unverified flood posts from X (Social Media) across English (en), Malay (ms), Chinese (zh), or mixed posts. Optionally filter by place name, language, or ISO publication time with +08:00. Always label results as unverified social media reports and preserve the original X post URLs.',
+    inputSchema: z.object({
+      place: z.string().trim().min(2).max(100).optional(),
+      language: z.enum(['en', 'ms', 'zh', 'mixed']).optional(),
+      ...timeRange,
+      limit: z.number().int().min(1).max(30).default(10),
+    }),
+  }, (filters) => records('/api/x-flood-reports', filters));
+  server.registerTool('rainfall_ranking', {
+    description: 'Rank the wettest current JPS rain gauges and districts across all of Selangor, Kuala Lumpur, and Putrajaya (or one district). Use period "hour" for last-hour rainfall or "today" for since-midnight rainfall. Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button.',
+    inputSchema: z.object({
+      period: z.enum(['hour', 'today']).default('hour'),
+      district: district.optional(),
+      limit: z.number().int().min(1).max(15).default(8),
+    }),
+  }, (filters) => records('/api/rain-ranking', filters));
+  server.registerTool('water_alerts_overview', {
+    description: 'List all current JPS water-level gauges at or above alert, warning, or danger across all of Selangor, Kuala Lumpur, and Putrajaya (or one district). Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button.',
+    inputSchema: z.object({
+      threshold: z.enum(['alert', 'warning', 'danger']).default('alert'),
+      district: district.optional(),
+      limit: z.number().int().min(1).max(30).default(15),
+    }),
+  }, (filters) => records('/api/water-alerts', filters));
+  server.registerTool('threshold_exceedance_ranking', {
+    description: 'Rank JPS water-level stations across Selangor, Kuala Lumpur, and Putrajaya (or one district) by how frequently they reach or exceed their own alert, warning, or danger threshold over a historical window (default 30 days, up to 366 days). Use this instead of water_level_ranking whenever someone asks which stations usually or most often reach alert, warning, or danger levels. Returns days at/above threshold, percentage of readings, separate alert/warning/danger counts, coverage dates, and a map_action token for a Visualize on map button.',
+    inputSchema: z.object({
+      threshold: z.enum(['alert', 'warning', 'danger']).default('alert'),
+      days: z.number().int().min(1).max(366).default(30),
+      district: district.optional(),
+      limit: z.number().int().min(1).max(20).default(10),
+    }),
+  }, (filters) => records('/api/threshold-ranking', filters));
+  server.registerTool('visualize_on_map', {
+    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, cameras, forecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
+    inputSchema: z.object({
+      mode: z.enum(['top_rain', 'water_alerts', 'focus', 'stations']),
+      district: district.optional(),
+      layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'cameras', 'forecast'])).max(9).optional(),
+      period: z.enum(['hour', 'today']).optional(),
+      threshold: z.enum(['alert', 'warning', 'danger']).optional(),
+      limit: z.number().int().min(1).max(10).optional(),
+      metric: observationMetric,
+      stations: z.array(z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i)).min(1).max(8).optional(),
+    }),
+  }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
+  await server.connect(new StdioServerTransport());
+}
+
+function saveProfile(configPath) {
+  const yaml = sourceRequire('yaml');
+  const settings = (fs.existsSync(configPath) ? yaml.parse(fs.readFileSync(configPath, 'utf8')) : {}) || {};
+  settings.mcp_servers = { [serverName]: {
+    command: process.execPath,
+    args: [__filename, '--mcp'],
+    tools: { include: toolNames, resources: false, prompts: false },
+  } };
+  settings.platform_toolsets = { api_server: [serverName] };
+  settings.platforms = { api_server: { enabled: true } };
+  settings.gateway = { standalone: true, multiplex_profiles: false };
+  settings.memory = { memory_enabled: false, user_profile_enabled: false };
+  settings.agent = { max_turns: 6 };
+  fs.writeFileSync(configPath, yaml.stringify(settings));
+  return settings;
+}
+
+function startGateway(configureModel) {
+  const profile = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'SelangorDashboard', 'Hermes');
+  fs.mkdirSync(profile, { recursive: true });
+  const configPath = path.join(profile, 'config.yaml');
+  const keyPath = path.join(profile, 'dashboard-gateway-key.txt');
+  const env = {
+    ...process.env,
+    HERMES_HOME: profile,
+    API_SERVER_ENABLED: 'true',
+    API_SERVER_HOST: '127.0.0.1',
+    API_SERVER_PORT: '8643',
+    API_SERVER_MODEL_NAME: 'hermes-agent',
+    API_SERVER_CORS_ORIGINS: '',
+  };
+  delete env.GATEWAY_PROXY_URL;
+  const run = (args) => {
+    const result = spawnSync('hermes.exe', args, { env, stdio: 'inherit' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`Hermes stopped with exit code ${result.status}.`);
+  };
+
+  if (!saveProfile(configPath).model || configureModel) {
+    console.log('Choose a model for the Selangor dashboard profile.');
+    run(['model']);
+    saveProfile(configPath);
+  }
+  run(['mcp', 'test', serverName]);
+  if (!fs.existsSync(keyPath)) fs.writeFileSync(keyPath, randomBytes(32).toString('hex'), { flag: 'wx' });
+  env.API_SERVER_KEY = fs.readFileSync(keyPath, 'utf8').trim();
+  console.log('Starting the dashboard Hermes gateway on 127.0.0.1:8643.');
+  run(['gateway', 'run']);
+}
+
+if (require.main === module) {
+  const { values } = parseArgs({ options: { mcp: { type: 'boolean' }, 'configure-model': { type: 'boolean' } } });
+  Promise.resolve().then(() => values.mcp ? serveTools() : startGateway(values['configure-model'])).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { saveProfile };

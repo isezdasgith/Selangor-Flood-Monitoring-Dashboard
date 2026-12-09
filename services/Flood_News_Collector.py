@@ -1,0 +1,721 @@
+import argparse
+import hashlib
+import html
+import json
+import re
+import ssl
+import tempfile
+import threading
+import unicodedata
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import Request, urlopen
+
+
+PORT = 8772
+INTERVAL_SECONDS = 15 * 60
+GEOLIBRE_ORIGINS = {'https://web.geolibre.app', 'https://geolibre.app', 'https://share.geolibre.app'}
+REPORT_DAYS = 7
+OUTLINE_HOURS = 72
+AGE_BANDS = (
+    (1, 'Past 24 hours', '#ff515b'),
+    (3, '1 to under 3 days', '#ff913d'),
+    (5, '3 to under 5 days', '#f4d350'),
+    (8, '5 to 7 days', '#62a8ff'),
+)
+MYT = timezone(timedelta(hours=8))
+ROOT = Path(__file__).resolve().parent
+TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+TLS.load_default_certs()
+SOURCES = {
+    'Media Selangor': ('https://mediaselangor.com/', 'https://mediaselangor.com/ms/category/selangor'),
+    'Bernama': ('https://www.bernama.com/en/general/index.php', 'https://www.bernama.com/en/region/index.php'),
+    'Sinar Harian': ('https://www.sinarharian.com.my/Selangor-KL',
+                    'https://www.sinarharian.com.my/tags?query=banjir-kilat'),
+    'The Star': ('https://www.thestar.com.my/metro/metro-news', 'https://www.thestar.com.my/news/nation'),
+    'Utusan Malaysia': ('https://www.utusan.com.my/category/nasional/tragedi/', 'https://www.utusan.com.my/tag/banjir/'),
+}
+ARTICLE_BODY = {
+    'Sinar Harian': ('div', 'id', 'articleText'),
+    'The Star': ('div', 'id', 'story-body'),
+    'Utusan Malaysia': ('div', 'class', 'elementor-widget-theme-post-content'),
+}
+TOPIC = re.compile(r'\b(?:banjir|flood(?:s|ing|water|waters|ed)?|inundat(?:ion|ed))\b', re.I)
+IMPACT = re.compile(
+    r'\b(?:dilanda banjir|dinaiki air|ditenggelami air|digenangi air|kawasan terjejas termasuk|'
+    r'kawasan(?: yang dilaporkan)? terjejas ialah|banjir(?: kilat)? (?:melanda|berlaku|di|yang melanda)|'
+    r'flood(?:s|ing)? (?:hit|struck|affected|in|at|swept)|flooded|inundated|'
+    r'flood(?:s|ing)? (?:was |were )?(?:also )?reported (?:at|in)|'
+    r'(?:flood[- ]affected|affected) areas (?:include|included|were)|'
+    r'banjir kilat|flash flood(?:s)?|susulan (?:kejadian )?banjir|resulting in flooding)\b', re.I,
+)
+SHELTER = re.compile(
+    r'\b(?:dipindahkan (?:ke|dan ditempatkan)|pusat pemindahan sementara|PPS|'
+    r'evacuated to|relocated to|temporary relief cent(?:re|er)s?|shelters?)\b', re.I,
+)
+ADVISORY = re.compile(
+    r'\b(?:amaran|warning|waspada|risiko|risk|ramalan|forecast|mitigasi|mitigation|'
+    r'kesiapsiagaan|preparedness|simulasi|simulation|projek|project|berpotensi|potential)\b', re.I,
+)
+HEADLINE_IMPACT = re.compile(
+    r'^(?:banjir(?: kilat)?|flood(?:s|ing)?|flash floods?)\b.*?(?:[:,]|\b(?:melanda|hit|struck|di|in)\b)', re.I,
+)
+REGION_LIST = re.compile(r'\b(?:beberapa kawasan|kawasan(?: yang dilaporkan)? terjejas (?:termasuk|ialah)|'
+                         r'(?:several|multiple) (?:areas|parts)|affected areas (?:include|included|were))\b', re.I)
+OUT_OF_STATE = re.compile(r'\b(?:perak|kedah|kelantan|terengganu|pahang|johor|melaka|'
+                          r'negeri sembilan|sabah|sarawak|perlis|pulau pinang|penang|'
+                          r'kuala lumpur|putrajaya|labuan)\b', re.I)
+DATELINE = re.compile(
+    r"^([A-Z][A-Z '’-]{1,40}?)(?:,\s*(?:\d{1,2}\s+[A-Z]+:\s*|[A-Z][a-z]+\s+\d{1,2}"
+    r"\s*\(Bernama\)\s*[-–—]+\s*)|:\s+|\s+[–—-]\s+)",
+)
+SECTION_NUMBER = r'[a-z]?\s*\d{1,3}[a-z]?'
+SECTION_LIST = re.compile(rf'\b(?:seksyen|sections?)\s+({SECTION_NUMBER}(?:\s+(?:dan|and|serta)\s+{SECTION_NUMBER})*)\b')
+SECTION_NAME = re.compile(rf'^(?:seksyen|section)\s+({SECTION_NUMBER})\s+(.+)$')
+LEGAL_SECTION = re.compile(r'^\s+(?:(?:of|under)\s+(?:the\s+)?)?(?:act|akta|enakmen|ordinance|regulations?)\b')
+
+
+def now():
+    return datetime.now(MYT)
+
+
+def compact(value):
+    return ' '.join(value.split())
+
+
+def normalize(value):
+    value = unicodedata.normalize('NFKD', value.lower())
+    value = ''.join(c for c in value if not unicodedata.combining(c))
+    value = re.sub(r'[^a-z0-9]+', ' ', value).strip()
+    words = {'kg': 'kampung', 'kampong': 'kampung', 'tmn': 'taman', 'sg': 'sungai', 'bkt': 'bukit'}
+    return ' '.join(words.get(word, word) for word in value.split())
+
+
+def fetch(url, timeout=14):
+    request = Request(url, headers={'User-Agent': 'SelangorFloodNews/1.0 (GeoLibre local prototype)',
+                                    'Accept': 'text/html,application/xhtml+xml'})
+    with urlopen(request, timeout=timeout, context=TLS) as response:
+        body = response.read(3_000_001)
+        if len(body) > 3_000_000:
+            raise ValueError('News page exceeds the response size limit')
+        return body.decode(response.headers.get_content_charset() or 'utf-8', errors='replace')
+
+
+class NewsHTML(HTMLParser):
+    def __init__(self, value, body=None):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self.paragraphs = []
+        self.meta = {}
+        self.canonical = ''
+        self.href = None
+        self.label = []
+        self.paragraph = None
+        self.skip = False
+        self.body = body
+        self.body_depth = 0
+        self.feed(value)
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if self.body and tag == self.body[0]:
+            _, key, marker = self.body
+            if self.body_depth or marker in (attrs.get(key) or '').split():
+                self.body_depth += 1
+        if tag == 'meta':
+            self.meta[attrs.get('property') or attrs.get('name')] = attrs.get('content', '')
+        elif tag == 'link' and attrs.get('rel') == 'canonical':
+            self.canonical = attrs.get('href', '')
+        elif tag == 'a':
+            self.href, self.label = attrs.get('href'), []
+        elif tag == 'img' and self.href and attrs.get('alt'):
+            self.label.append(attrs['alt'])
+        elif tag == 'p' and (self.body is None or self.body_depth):
+            self.paragraph = []
+        elif tag in {'script', 'style'}:
+            self.skip = True
+
+    def handle_data(self, value):
+        if not self.skip:
+            if self.href:
+                self.label.append(value)
+            if self.paragraph is not None:
+                self.paragraph.append(value)
+
+    def handle_endtag(self, tag):
+        if self.body_depth and tag == self.body[0]:
+            self.body_depth -= 1
+        if tag == 'a' and self.href:
+            self.links.append((self.href, compact(' '.join(self.label))))
+            self.href = None
+        elif tag == 'p' and self.paragraph is not None:
+            self.paragraphs.append(compact(' '.join(self.paragraph)))
+            self.paragraph = None
+        elif tag in {'script', 'style'}:
+            self.skip = False
+
+
+def article_url(source, base, href):
+    parsed = urlsplit(urljoin(base, href))
+    if parsed.scheme != 'https':
+        return None
+    if source == 'Media Selangor' and parsed.hostname in {'mediaselangor.com', 'www.mediaselangor.com'}:
+        if re.fullmatch(r'/(?:ms|en)/20\d{2}/\d{2}/\d+/?', parsed.path):
+            return 'https://mediaselangor.com' + parsed.path.rstrip('/')
+    if source == 'Bernama' and parsed.hostname in {'bernama.com', 'www.bernama.com'}:
+        identifier = parse_qs(parsed.query).get('id', [''])[0]
+        if re.fullmatch(r'/en/(?:[a-z_]+/)?news\.php', parsed.path) and identifier.isdecimal():
+            return f'https://www.bernama.com/en/news.php?id={identifier}'
+    if source == 'Sinar Harian' and parsed.hostname in {'sinarharian.com.my', 'www.sinarharian.com.my'}:
+        if re.fullmatch(r'/article/\d+/edisi/selangor-kl/[^/]+/?', parsed.path, re.I):
+            return 'https://www.sinarharian.com.my' + parsed.path.rstrip('/')
+    if source == 'The Star' and parsed.hostname in {'thestar.com.my', 'www.thestar.com.my'}:
+        if re.fullmatch(r'/(?:metro/(?:metro-news|community)|news/nation)/20\d{2}/\d{2}/\d{2}/[^/]+/?', parsed.path):
+            return 'https://www.thestar.com.my' + parsed.path.rstrip('/')
+    if source == 'Utusan Malaysia' and parsed.hostname in {'utusan.com.my', 'www.utusan.com.my'}:
+        if re.fullmatch(r'/(?:nasional|berita)(?:/[a-z-]+)?/20\d{2}/\d{2}/[^/]+/?', parsed.path):
+            return 'https://www.utusan.com.my' + parsed.path.rstrip('/') + '/'
+    return None
+
+
+def discover(source, listings):
+    candidates, errors = {}, []
+    for listing in listings:
+        try:
+            raw = fetch(listing)
+            page_links = NewsHTML(raw).links
+            if source == 'The Star':
+                # Section pages render article cards from a JSON object embedded in the HTML.
+                embedded = re.search(r'<script\b[^>]*>\s*var listing\s*=\s*(?=\{)', raw)
+                if embedded:
+                    listing_data, _ = json.JSONDecoder().raw_decode(raw[embedded.end():])
+                    page_links = [(urljoin('https://www.thestar.com.my/', row['permalink']), row['article_title'])
+                                  for row in listing_data.get('data', [])
+                                  if isinstance(row, dict) and row.get('permalink') and row.get('article_title')] + page_links
+            links = [(article_url(source, listing, url), html.unescape(label)) for url, label in page_links]
+            if not any(url for url, _ in links):
+                raise ValueError('No recognizable news links')
+            for url, label in links:
+                if url and TOPIC.search(label):
+                    candidates[url] = label
+        except (OSError, ValueError) as error:
+            errors.append(f'{urlsplit(listing).path or "/"}: {error}')
+    return list(candidates)[:20], errors
+
+
+def published_time(value):
+    try:
+        timestamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        for fmt in ('%d/%m/%Y %I:%M %p', '%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M'):
+            try:
+                timestamp = datetime.strptime(value, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError('Article publication time was missing or unrecognized') from None
+    return (timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=MYT)).astimezone(MYT)
+
+
+def article_content(source, url, raw):
+    page = NewsHTML(raw, ARTICLE_BODY.get(source))
+    headline = compact(page.meta.get('og:title', ''))
+    if not headline:
+        raise ValueError('Article headline is missing')
+    # The Star's article:published_time can label local wall time as UTC.
+    date_field = 'cXenseParse:recs:publishtime' if source == 'The Star' else 'article:published_time'
+    published = published_time(page.meta.get(date_field) or page.meta.get('datePublished', ''))
+    if source == 'Media Selangor':
+        content = re.search(r'<article\b[^>]*\bid=["\']full_content["\'][^>]*>(.*?)</article>', raw, re.I | re.S)
+        paragraphs = NewsHTML(content[1]).paragraphs if content else []
+    elif source == 'Bernama':
+        first = next((i for i, p in enumerate(page.paragraphs) if re.search(r'\(Bernama\)\s*[-–]', p, re.I)), None)
+        paragraphs = page.paragraphs[first:] if first is not None else []
+    else:
+        paragraphs = page.paragraphs
+    paragraphs = [p for p in paragraphs if p and not p.startswith('--')
+                  and not re.match(r'^(?:Artikel Berkaitan|Related stor(?:y|ies)|Baca juga)\s*:', p, re.I)][:9]
+    if not paragraphs:
+        raise ValueError('Article body could not be read')
+    return headline, published, paragraphs, article_url(source, url, page.canonical) or url
+
+
+def place_pattern(aliases):
+    alternatives = '|'.join(map(re.escape, sorted(aliases, key=len, reverse=True)))
+    return re.compile(r'\b(?:' + alternatives + r')\b') if alternatives else re.compile(r'(?!)')
+
+
+def section_code(value):
+    return re.sub(r'(?<!\d)0+(?=\d)', '', value.replace(' ', '')).upper()
+
+
+class Places:
+    def __init__(self, path, areas_path):
+        records = json.loads(path.read_text(encoding='utf-8'))
+        self.aliases = {}
+        self.sections = {}
+        self.towns = {}
+        for record in records:
+            self.add_aliases(record, record['aliases'])
+            if record.get('section_context'):
+                town = normalize(record['name'])
+                for alias in [record['name'], *record.get('context_aliases', [])]:
+                    self.towns[normalize(alias)] = town
+            section = SECTION_NAME.fullmatch(normalize(record['name']))
+            if section:
+                number, town = section.groups()
+                self.sections.setdefault((town, section_code(number)), {})[record['name']] = record
+                self.towns[town] = town
+        self.areas = {}
+        for feature in json.loads(areas_path.read_text(encoding='utf-8'))['features']:
+            self.areas[feature['id']] = feature['geometry']
+            meta = feature['properties']
+            place = {'name': meta['name'], 'precision': 'General area · exact flood extent unknown',
+                     'area': feature['id'], 'boundary': meta['boundary'], 'boundary_source': meta.get('source', '')}
+            self.add_aliases(place, meta['aliases'])
+        self.pattern = place_pattern(self.aliases)
+        self.locality_pattern = place_pattern(self.towns)
+
+    def add_aliases(self, place, aliases):
+        for alias in aliases:
+            # Keep different places with the same alias. A boundary for the same place supersedes its point.
+            self.aliases.setdefault(normalize(alias), {})[normalize(place['name'])] = place
+
+    def localities(self, text):
+        return {self.towns[hit[0]] for hit in self.locality_pattern.finditer(normalize(text))}
+
+    def resolve(self, clause, report_town=None):
+        text = normalize(re.sub(r'(?<=\d),\s*(?=[A-Za-z]?\s*\d)', ' and ', clause))
+        named = list(self.pattern.finditer(text))
+        locations = {}
+        review = set()
+        for hit in named:
+            candidates = self.aliases[hit[0]]
+            place = candidates.get(hit[0])
+            if place is None and len(candidates) == 1:
+                place = next(iter(candidates.values()))
+            if place:
+                locations[place['name']] = place
+            else:
+                review.add(hit[0])
+
+        towns = list(self.locality_pattern.finditer(text))
+        clause_towns = {self.towns[hit[0]] for hit in towns}
+        for mention in SECTION_LIST.finditer(text):
+            if LEGAL_SECTION.match(text[mention.end():]):
+                continue
+            if any(hit.start() <= mention.start() and hit.end() >= mention.end() for hit in named):
+                continue
+            # An adjacent town qualifies this mention even when several towns appear in the article.
+            qualifiers = {self.towns[hit[0]] for hit in towns
+                          if (hit.end() <= mention.start() or mention.end() <= hit.start())
+                          and text[min(hit.end(), mention.end()):max(hit.start(), mention.start())].strip()
+                          in {'', 'di', 'in', 'at', 'of'}}
+            scope = qualifiers or clause_towns or ({report_town} if report_town else set())
+            town = next(iter(scope)) if len(scope) == 1 else None
+            for value in re.split(r'\s+(?:dan|and|serta)\s+', mention[1]):
+                number = section_code(value)
+                candidates = self.sections.get((town, number), {})
+                if len(candidates) == 1:
+                    place = next(iter(candidates.values()))
+                    locations[place['name']] = place
+                else:
+                    review.add(f'Seksyen {number}' + (f', {town.title()}' if town else ''))
+        return list(locations.values()), review
+
+    def find(self, clause):
+        return self.resolve(clause)[0]
+
+
+def flood_clauses(headline, paragraphs):
+    # Take only explicit incident wording, and cut each clause before an evacuation destination.
+    head = SHELTER.split(headline, maxsplit=1)[0]
+    if (IMPACT.search(head) or HEADLINE_IMPACT.search(head)) and not ADVISORY.search(head):
+        yield head, False
+    for paragraph in paragraphs[:6]:
+        for sentence in re.split(r'[.!?](?:\s+|$)', paragraph):
+            clause = SHELTER.split(sentence, maxsplit=1)[0]
+            if IMPACT.search(clause) and not ADVISORY.search(clause):
+                yield clause, True
+
+
+def classify(source, url, raw, places):
+    headline, published, paragraphs, url = article_content(source, url, raw)
+    dateline = DATELINE.match(paragraphs[0])
+    if dateline:
+        paragraphs[0] = paragraphs[0][dateline.end():]
+    text = ' '.join([headline, *paragraphs[:4]])
+    if not TOPIC.search(text):
+        return None
+    clauses = [(clause, from_body) for clause, from_body in flood_clauses(headline, paragraphs)
+               if not OUT_OF_STATE.search(clause)]
+    towns = set().union(*(places.localities(clause) for clause, _ in clauses))
+    dateline_town = places.towns.get(normalize(dateline[1])) if dateline else None
+    # A dateline supplies context only when the same town is also mentioned in the incident wording.
+    report_town = next(iter(towns)) if len(towns) == 1 else None
+    if dateline_town in towns:
+        report_town = dateline_town
+    matches = {}
+    review = set()
+    explicitly_listed = set()
+    description_clauses = []
+    for clause, from_body in clauses:
+        incident = re.split(r'\s+(?:dipercayai |disyaki )?akibat\s+', clause, maxsplit=1, flags=re.I)[0]
+        found, unresolved = places.resolve(incident if IMPACT.search(incident) else clause, report_town)
+        if not found and not unresolved and incident != clause:
+            found, unresolved = places.resolve(clause, report_town)
+        review.update(unresolved)
+        precise = [p for p in found if not p.get('area') and p['precision'] == 'Named locality (approximate)']
+        is_region_list = bool(REGION_LIST.search(clause) and len(found) > 1)
+        candidates = found if is_region_list else precise or (found if len(found) == 1 else [])
+        for candidate in candidates:
+            matches[candidate['name']] = candidate
+            if is_region_list:
+                explicitly_listed.add(candidate['name'])
+        if candidates and from_body:
+            description_clauses.append((len(candidates), clause))
+    # Keep additional areas if the article explicitly lists them. A district after a place name
+    # usually qualifies that place rather than describing a separate incident.
+    if any(not p.get('area') and p['precision'] == 'Named locality (approximate)' for p in matches.values()):
+        matches = {name: p for name, p in matches.items()
+                   if p['precision'] == 'Named locality (approximate)' or name in explicitly_listed}
+    if not matches and not re.search(r'\bselangor\b', text, re.I) and not list(places.find(text)):
+        return None
+
+    event_day = None
+    yesterday_flood = re.compile(r'\b(?:banjir|flood(?:ing|s)?|ditenggelami air|dinaiki air)\b'
+                                 r'[^.!?]{0,120}\b(?:semalam|yesterday)\b', re.I)
+    if any(yesterday_flood.search(p) for p in [headline, *paragraphs[:2]]):
+        event_day = (published.date() - timedelta(days=1)).isoformat()
+    # Roll-ups, advisories and ambiguous reports remain readable in the collector without a map pin.
+    description = max(description_clauses, key=lambda item: item[0])[1] if description_clauses else paragraphs[0]
+    words = description.split()
+    description = ' '.join(words[:23]) + ('…' if len(words) > 23 else '')
+    lead = normalize(paragraphs[0])
+    return {'url': url, 'source': source, 'headline': headline, 'description': description,
+            'published': published.isoformat(), 'event_day': event_day, 'places': list(matches.values()),
+            'location_review': sorted(review),
+            'lead_digest': hashlib.sha256(lead.encode()).hexdigest() if len(lead.split()) >= 16 else ''}
+
+
+def reprint(first, second):
+    if first['source'] == second['source']:
+        return False
+    gap = abs(datetime.fromisoformat(first['published']) - datetime.fromisoformat(second['published']))
+    if gap > timedelta(days=1):
+        return False
+    if first.get('lead_digest') and first['lead_digest'] == second.get('lead_digest'):
+        return True
+    headline = normalize(first['headline'])
+    return (len(headline.split()) >= 6 and headline == normalize(second['headline'])
+            and normalize(first.get('description', '')) == normalize(second.get('description', '')))
+
+
+def recent(value, as_of=None):
+    as_of = as_of or now()
+    return as_of - timedelta(days=REPORT_DAYS) <= datetime.fromisoformat(value) <= as_of
+
+
+def check_source(source, listings, seen, places):
+    urls, errors = discover(source, listings)
+    processed = {}
+    for url in urls:
+        if url in seen:
+            continue
+        try:
+            processed[url] = classify(source, url, fetch(url), places)
+        except (OSError, ValueError) as error:
+            errors.append(f'Article {url}: {error}')
+    return len(urls), processed, errors
+
+
+def map_features(reports, areas, as_of=None):
+    as_of = as_of or now()
+    outline_cutoff = as_of - timedelta(hours=OUTLINE_HOURS)
+    groups = {}
+    for report in sorted(reports, key=lambda r: datetime.fromisoformat(r['published'])):
+        if not recent(report['published'], as_of):
+            continue
+        published = datetime.fromisoformat(report['published'])
+        for place in report['places']:
+            area = place.get('area')
+            if area and published < outline_cutoff:
+                continue
+            # Reports on the same map feature share its newest eligible publication and colour.
+            key = (place['name'], area or tuple(place['coordinates']))
+            groups.setdefault(key, []).append((place, report))
+    pins, outlines = [], []
+    for key, entries in groups.items():
+        entries.reverse()
+        place, newest = entries[0]
+        name = place['name']
+        geometry = areas.get(place.get('area')) if place.get('area') else {'type': 'Point', 'coordinates': place['coordinates']}
+        if not geometry:
+            continue
+        sources = list(dict.fromkeys(report['source'] for _, report in entries))
+        linked = list({r['url']: r for _, r in entries}.values())
+        published = datetime.fromisoformat(newest['published'])
+        day = newest['event_day']
+        age_days = (as_of - published).total_seconds() / 86400
+        _, band, colour = next(band for band in AGE_BANDS if age_days < band[0])
+        properties = {
+            'Location': name, 'Alert': 'Reported flooding', 'Headline': newest['headline'], 'Sources': ', '.join(sources),
+            'Description': newest.get('description') or newest['headline'],
+            'Published (MYT)': published.strftime('%d %b %Y, %H:%M MYT'), 'News age': band,
+            'Location precision': place['precision'], 'Reports': len(linked), 'Read latest report': newest['url'],
+            'Incident date': date.fromisoformat(day).strftime('%d %b %Y') if day else 'Not stated',
+            'marker-color': colour, 'fill': colour, 'stroke': colour if place.get('area') else '#17202e',
+        }
+        if newest.get('location_review'):
+            properties['Locations to review'] = ' · '.join(newest['location_review'])
+        if place.get('reference'):
+            properties['Location reference'] = place['reference']
+        if place.get('area'):
+            properties.update({'fill-opacity': 0.035, 'stroke-opacity': 0.96, 'stroke-width': 2.6})
+            properties['Reference boundary'] = place['boundary']
+            if place.get('boundary_source'):
+                properties['Boundary source'] = place['boundary_source']
+        for i, related in enumerate(linked[1:4], start=1):
+            properties[f'Related date {i}'] = datetime.fromisoformat(related['published']).strftime('%d %b %Y, %H:%M MYT')
+            properties[f'Related report {i}'] = related['url']
+        destination = outlines if place.get('area') else pins
+        destination.append({'type': 'Feature', 'id': hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16],
+                            'geometry': geometry, 'properties': properties})
+    return ({'type': 'FeatureCollection', 'features': pins}, {'type': 'FeatureCollection', 'features': outlines})
+
+
+class Collector:
+    def __init__(self, directory=ROOT, store=None):
+        self.path = directory / 'Flood_News_Cache.json'
+        self.places = Places(directory / 'Flood_News_Places.json', directory / 'Flood_News_Areas.geojson')
+        self.store = store
+        self.lock = threading.Lock()
+        self.refresh_lock = threading.Lock()
+        self.refresh_requested = threading.Event()
+        self.refresh_task = None
+        self.data = {'reports': {}, 'seen': {}, 'checked': None, 'sources': {}}
+        saved = self.store.news_state() if self.store else None
+        if saved is not None:
+            self.data.update(saved)
+        elif self.path.exists():
+            try:
+                self.data.update(json.loads(self.path.read_text(encoding='utf-8')))
+            except (OSError, ValueError) as error:
+                print(f'Could not read the saved feed: {error}', flush=True)
+            if self.store and self.data['reports']:
+                self.store.save_news(self.data, {}, self.places.areas, now())
+
+    def snapshot(self):
+        with self.lock:
+            return self.data
+
+    def check(self):
+        last = self.snapshot()
+        started = now()
+        reports = {url: report for url, report in last['reports'].items() if recent(report['published'], started)}
+        seen = {url: stamp for url, stamp in last['seen'].items() if recent(stamp, started)}
+        checked = started.isoformat()
+        status = {}
+        archived = {}
+        with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+            pending = {source: pool.submit(check_source, source, listings, set(seen), self.places)
+                       for source, listings in SOURCES.items()}
+            for source, future in pending.items():
+                found, processed, errors = future.result()
+                added = 0
+                for url, report in processed.items():
+                    seen[url] = checked
+                    if not report or not recent(report['published']):
+                        continue
+                    archived[url] = report
+                    duplicate = next((prev for prev in reports.values() if reprint(report, prev)), None)
+                    if duplicate and source != 'Bernama':
+                        continue
+                    if duplicate:
+                        del reports[duplicate['url']]
+                    reports[report['url']] = report
+                    added += 1
+                status[source] = {'found': found, 'added': added, 'errors': errors}
+        data = {'reports': reports, 'seen': seen, 'sources': status, 'checked': checked}
+        if self.store:
+            self.store.save_news(data, archived, self.places.areas, started)
+        with self.lock:
+            self.data = data
+        if self.store is None:
+            self.write_cache(data)
+        pins, outlines = map_features(reports.values(), self.places.areas)
+        print(f'{now():%d %b %Y %H:%M} MYT | {len(reports)} reports, {len(pins["features"])} pins, '
+              f'{len(outlines["features"])} area outlines', flush=True)
+
+    def write_cache(self, data):
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent,
+                                             prefix='flood_news_', suffix='.tmp', delete=False) as output:
+                temp_path = Path(output.name)
+                json.dump(data, output, ensure_ascii=False)
+            try:
+                temp_path.replace(self.path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f'Could not save the feed cache: {error}', flush=True)
+    def request_refresh(self):
+        with self.refresh_lock:
+            if self.refresh_task is None or self.refresh_task.done():
+                self.refresh_task = Future()
+                self.refresh_requested.set()
+            return self.refresh_task
+
+    def run(self, stopped):
+        while not stopped.is_set():
+            with self.refresh_lock:
+                if self.refresh_task is None or self.refresh_task.done():
+                    self.refresh_task = Future()
+                task = self.refresh_task
+                self.refresh_requested.clear()
+            try:
+                self.check()
+            except Exception as error:
+                task.set_exception(error)
+                print(f'News refresh failed: {error}', flush=True)
+            else:
+                task.set_result(self.snapshot())
+            self.refresh_requested.wait(INTERVAL_SECONDS)
+
+
+def status_page(data, reports, pin_count, outline_count):
+    rows = ''.join(f'<li><strong>{html.escape(r["source"])}</strong> · '
+                   f'<a href="{html.escape(r["url"], quote=True)}">{html.escape(r["headline"])}</a>'
+                   f'<small>{datetime.fromisoformat(r["published"]):%d %b %Y, %H:%M} MYT · '
+                   f'{html.escape(", ".join(p["name"] for p in r["places"]) or "Location needs review")}</small>'
+                   + (f'<small>Locations to review — {html.escape(" · ".join(r["location_review"]))}</small>'
+                      if r.get('location_review') else '') +
+                   f'<small>{html.escape(r.get("description", ""))}</small></li>'
+                   for r in sorted(reports, key=lambda row: row['published'], reverse=True))
+    sources = ''.join(f'<li>{html.escape(source)} · {source_status["found"]} flood-related links checked'
+                      + (f' · {len(source_status["errors"])} source or article errors' if source_status['errors'] else '') + '</li>'
+                      for source, source_status in data['sources'].items())
+    checked = datetime.fromisoformat(data['checked']).strftime('%d %b %Y %H:%M MYT') if data['checked'] else 'Checking sources…'
+    return ('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            '<title>Selangor Flood News</title>'
+            '<style>body{margin:32px auto;padding:0 18px;max-width:780px;font:16px/1.5 system-ui;background:#132131;color:#edf4ff}'
+            'a{color:#acdfff}small{display:block;color:#bfd4ea}li{margin-bottom:8px}h2{font-size:20px}'
+            'button{font:inherit;color:inherit;background:#223850;border:1px solid #6783a0;border-radius:5px;padding:6px 12px;cursor:pointer}'
+            'button:disabled{opacity:.6;cursor:wait} #refresh-status{margin-left:.65em}</style>'
+            f'<h1>Selangor Flood News</h1><p>{len(reports)} reports in the last {REPORT_DAYS} days · '
+            f'{pin_count} pins · {outline_count} area outlines</p>'
+            f'<p>{checked} · checks every 15 minutes · <a href="/flood-news.geojson">Pins</a> · '
+            '<a href="/flood-news-areas.geojson">Area outlines</a></p>'
+            '<button id="refresh-news" type="button">Refresh news</button><span id="refresh-status" role="status"></span>'
+            f'<h2>Sources</h2><ul>{sources}</ul><h2>Recent reports</h2><ul>{rows}</ul>'
+            '<p>Place data: <a href="https://www.geonames.org/">GeoNames</a>. Local reference boundaries: '
+            '<a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>.</p>'
+            '<script>const button=document.querySelector("#refresh-news");'
+            'const status=document.querySelector("#refresh-status");'
+            'const reload=setTimeout(()=>location.reload(),60000);'
+            'button.addEventListener("click",async()=>{'
+            'clearTimeout(reload);button.disabled=true;status.textContent="Checking news sources…";'
+            'try{const response=await fetch("/refresh",{method:"POST",headers:{"Content-Type":"application/json"}});'
+            'if(!response.ok)throw new Error();location.reload();}'
+            'catch{status.textContent="Refresh failed. Try again.";button.disabled=false;}'
+            '});</script></html>')
+
+
+class FeedHandler(BaseHTTPRequestHandler):
+    def refresh_allowed(self):
+        port = self.server.server_port
+        local_hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
+        origin = self.headers.get('Origin')
+        return (self.headers.get('Host') in local_hosts
+                and (origin is None or origin in GEOLIBRE_ORIGINS | {f'http://{host}' for host in local_hosts}))
+
+    def reply(self, status, body, content_type):
+        payload = body.encode('utf-8')
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Cache-Control', 'no-store')
+            if self.path == '/refresh':
+                origin = self.headers.get('Origin')
+                if origin and self.refresh_allowed():
+                    self.send_header('Access-Control-Allow-Origin', origin)
+                    self.send_header('Vary', 'Origin')
+            else:
+                self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Access-Control-Allow-Private-Network', 'true')
+            self.send_header('Access-Control-Allow-Methods', 'POST, OPTIONS' if self.path == '/refresh' else 'GET, OPTIONS')
+            self.send_header('Access-Control-Allow-Headers', 'Content-Type, If-None-Match, If-Modified-Since')
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_OPTIONS(self):
+        status = 403 if self.path == '/refresh' and not self.refresh_allowed() else 204
+        self.reply(status, '', 'text/plain')
+
+    def do_POST(self):
+        if self.path != '/refresh':
+            self.reply(404, 'Unknown path', 'text/plain')
+            return
+        if not self.refresh_allowed() or self.headers.get_content_type() != 'application/json':
+            self.reply(403, 'Refresh must come from the local collector page or GeoLibre.', 'text/plain')
+            return
+        try:
+            data = self.server.collector.request_refresh().result()
+        except Exception:
+            self.reply(503, 'News refresh failed. Check the collector window.', 'text/plain')
+            return
+        errors = sum(bool(source['errors']) for source in data['sources'].values())
+        self.reply(200, json.dumps({'checked': data['checked'], 'source_errors': errors}), 'application/json')
+
+    def do_GET(self):
+        data = self.server.collector.snapshot()
+        as_of = now()
+        reports = [r for r in data['reports'].values() if recent(r['published'], as_of)]
+        pins, outlines = map_features(reports, self.server.collector.places.areas, as_of)
+        if self.path == '/flood-news.geojson':
+            self.reply(200, json.dumps(pins, ensure_ascii=False), 'application/geo+json')
+        elif self.path == '/flood-news-areas.geojson':
+            self.reply(200, json.dumps(outlines, ensure_ascii=False), 'application/geo+json')
+        elif self.path == '/status.json':
+            self.reply(200, json.dumps({'checked': data['checked'], 'sources': data['sources'],
+                                        'reports': len(reports), 'pins': len(pins['features']),
+                                        'outlines': len(outlines['features'])}), 'application/json')
+        elif self.path == '/':
+            self.reply(200, status_page(data, reports, len(pins['features']), len(outlines['features'])), 'text/html; charset=utf-8')
+        else:
+            self.reply(404, 'Unknown path', 'text/plain')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--once', action='store_true', help='Collect and save one batch without starting the server')
+    args = parser.parse_args()
+    collector = Collector()
+    if args.once:
+        collector.check()
+        return
+    stop = threading.Event()
+    with ThreadingHTTPServer(('127.0.0.1', PORT), FeedHandler) as server:
+        server.collector = collector
+        threading.Thread(target=collector.run, args=(stop,), daemon=True).start()
+        print(f'Flood News is running at http://127.0.0.1:{PORT}/', flush=True)
+        print('Keep this window open. Press Ctrl+C to stop.', flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            collector.refresh_requested.set()
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Secrets & local runtime state
+.env
+.env.*
+*.key
+*.pem
+*token*
+*secret*
+services/X_Flood_State.json
+services/x_flood_*.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

@@ -1,0 +1,111 @@
+<style>
+  #selangor-hermes {
+    position: fixed;
+    z-index: 1000;
+    inset: auto max(1rem, env(safe-area-inset-right)) max(3.25rem, env(safe-area-inset-bottom)) auto;
+    color: #e5edf5;
+    font: 14px/1.5 system-ui, sans-serif;
+  }
+  #selangor-hermes button {
+    border: 1px solid #496074;
+    border-radius: .45rem;
+    background: #23384a;
+    color: #eef6ff;
+    padding: .4rem .7rem;
+    cursor: pointer;
+    font: inherit;
+  }
+  #selangor-hermes button:hover:not(:disabled) { background: #2d4860; }
+  #selangor-hermes .hermes-viz-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    margin: .25rem .35rem .25rem 0;
+    border-color: #5cb8e6;
+    background: #1c4460;
+    font-size: 13px;
+  }
+  #selangor-hermes .hermes-viz-btn:hover:not(:disabled) { background: #26597d; }
+  #selangor-hermes :focus-visible { outline: 2px solid #9bd8ff; outline-offset: 2px; }
+  #selangor-hermes :disabled { opacity: .55; cursor: default; }
+  #selangor-hermes .hermes-card {
+    width: min(23rem, calc(100vw - 2rem));
+    height: min(29rem, calc(100dvh - 7rem));
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #3c5268;
+    border-radius: .65rem;
+    background: #142230;
+    box-shadow: 0 .4rem 1.5rem #0006;
+  }
+  #selangor-hermes header, #selangor-hermes form, #selangor-hermes footer {
+    padding: .65rem .8rem;
+  }
+  #selangor-hermes header, #selangor-hermes .hermes-controls {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .65rem;
+  }
+  #selangor-hermes header, #selangor-hermes form { border-bottom: 1px solid #324757; }
+  #selangor-hermes h2 { font-size: 1rem; margin: 0; }
+  #selangor-hermes .hermes-messages {
+    flex: 1;
+    overflow: auto;
+    min-height: 0;
+    padding: .8rem;
+    overscroll-behavior: contain;
+  }
+  #selangor-hermes p { margin: 0 0 .65rem; }
+  #selangor-hermes .hermes-message { margin: 0 0 .65rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #selangor-hermes .hermes-table-scroll { overflow-x: auto; margin: .55rem 0; }
+  #selangor-hermes table { border-collapse: collapse; width: 100%; white-space: normal; }
+  #selangor-hermes th, #selangor-hermes td { border: 1px solid #496074; padding: .35rem .45rem; text-align: left; }
+  #selangor-hermes th { background: #23384a; }
+  #selangor-hermes p[data-role="user"] {
+    margin-left: 1.35rem;
+    padding: .45rem .65rem;
+    border-radius: .45rem;
+    background: #253b50;
+  }
+  #selangor-hermes a { color: #a8d9ff; text-decoration: underline; }
+  #selangor-hermes form { display: grid; gap: .35rem; border-top: 1px solid #324757; }
+  #selangor-hermes textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    max-height: 6rem;
+    border: 1px solid #496074;
+    border-radius: .35rem;
+    background: #0e1b28;
+    color: inherit;
+    padding: .35rem .5rem;
+    font: inherit;
+  }
+  #selangor-hermes footer { color: #b5c6d7; font-size: .82rem; }
+  #selangor-hermes [role="status"]:empty { display: none; }
+  #selangor-hermes [hidden] { display: none; }
+</style>
+<div id="selangor-hermes" data-configured="__HERMES_CONFIGURED__">
+  <button type="button" data-hermes-open aria-controls="selangor-hermes-chat" aria-expanded="false">Ask Hermes</button>
+  <aside class="hermes-card" id="selangor-hermes-chat" aria-labelledby="selangor-hermes-title" hidden>
+    <header>
+      <h2 id="selangor-hermes-title">Ask Hermes</h2>
+      <button type="button" data-hermes-close>Hide chat</button>
+    </header>
+    <div class="hermes-messages" role="log" aria-label="Conversation" aria-live="polite">
+      <p>Ask about saved JPS station readings, flood news, or X social reports.</p>
+    </div>
+    <form>
+      <label for="selangor-hermes-question">Question</label>
+      <textarea id="selangor-hermes-question" rows="2" required maxlength="1500"></textarea>
+      <div class="hermes-controls">
+        <button type="button" data-hermes-clear>Clear chat</button>
+        <button type="button" data-hermes-clear-viz hidden>Clear highlight</button>
+        <button type="submit">Send</button>
+      </div>
+    </form>
+    <footer role="status"></footer>
+  </aside>
+</div>
+<script src="/full/hermes-panel.js" defer></script>

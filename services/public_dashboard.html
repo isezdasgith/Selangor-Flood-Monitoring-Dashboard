@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Selangor Monitoring</title>
+  <style>
+    :root { color-scheme: dark; background: #151d28; color: #e9f0f6; font: 15px/1.45 system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(18rem, 23rem); height: 100dvh; }
+    iframe { border: 0; width: 100%; height: 100%; }
+    aside { min-height: 0; overflow: auto; padding: 1rem; background: #1a2634; border-left: 1px solid #3c4d60; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .65rem; }
+    h1 { font-size: 1.05rem; margin: 0; }
+    label { display: block; margin: .6rem 0 .25rem; color: #cfdae4; }
+    select, input, button { font: inherit; color: inherit; background: #223345; border: 1px solid #52687e; border-radius: .3rem; }
+    input, select { width: 100%; padding: .43rem .5rem; }
+    button { padding: .34rem .6rem; cursor: pointer; }
+    button:hover { background: #304960; }
+    button:disabled { opacity: .6; cursor: wait; }
+    :focus-visible { outline: 2px solid #8cdef0; outline-offset: 2px; }
+    [role=status] { color: #bad0dd; margin: .7rem 0; min-height: 1.4rem; }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li { padding: .7rem 0; border-top: 1px solid #3c4d60; }
+    li p { margin: .2rem 0; overflow-wrap: anywhere; }
+    .metadata { font-size: .86rem; color: #bdcad7; }
+    .row-actions { margin-top: .5rem; display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+    footer { border-top: 1px solid #3c4d60; padding-top: .75rem; margin-top: .75rem; }
+    a { color: #8cdef0; }
+    @media (max-width: 720px) {
+      main { display: block; height: auto; }
+      iframe { display: block; height: 56vh; min-height: 17rem; }
+      aside { border-left: 0; border-top: 1px solid #3c4d60; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <iframe id="map" src="__GEOLIBRE_VIEWER__" title="Selangor GeoLibre map" __LOCAL_EMBED_PERMISSION__></iframe>
+    <aside aria-labelledby="station-panel">
+      <header>
+        <h1 id="station-panel">JPS station monitoring</h1>
+        <button id="refresh" type="button" title="Reload the latest saved readings and refresh the map">Refresh</button>
+      </header>
+      <label for="feed">Data layer</label>
+      <select id="feed">
+        <option value="water">Water levels</option>
+        <option value="rain">Rain gauges</option>
+        <option value="alerts">JPS notifications</option>
+        <option value="sirens">Siren notifications</option>
+        <option value="sirenStations">Siren stations</option>
+        <option value="flood-news">Flood news</option>
+        <option value="x-flood">Social Media News (X)</option>
+      </select>
+      <label for="search" id="search-label">Find a station</label>
+      <input id="search" type="search" placeholder="Station name, code or district" autocomplete="off">
+      <p id="status" role="status">Loading saved readings…</p>
+      <ul id="results" aria-label="Monitoring results"></ul>
+      <button id="more" type="button" hidden>Show more</button>
+      <footer>
+        <a id="open-map" href="__GEOLIBRE_VIEWER__" target="_blank" rel="noopener noreferrer">Open map in a new tab</a>
+      </footer>
+    </aside>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    const map = $("map");
+    const baseViewer = new URL(map.src);
+    const clock = new Intl.DateTimeFormat("en-MY", { timeZone: "Asia/Kuala_Lumpur", hour: "numeric", minute: "2-digit" });
+    const pageSize = 30;
+    let records = [];
+    let visible = pageSize;
+    let focused = null;
+    let lastLoaded = null;
+    let activeRequest;
+    let mapRevision = 0;
+
+    function reloadMap() {
+      const viewer = new URL(baseViewer);
+      const project = new URL(viewer.searchParams.get("url"));
+      project.searchParams.set("feed", $("feed").value);
+      if (focused) project.searchParams.set("focus", focused.join(","));
+      project.searchParams.set("view", String(++mapRevision));
+      viewer.searchParams.set("url", project.href);
+      $("open-map").href = viewer.href;
+      map.src = viewer.href;
+    }
+
+    function textLine(parent, text, className) {
+      if (!text) return;
+      const line = document.createElement("p");
+      line.className = className;
+      line.textContent = text;
+      parent.append(line);
+    }
+
+    function searchText(value) {
+      return String(value ?? "").toLowerCase().replace(/\btmn\.?(?=\s|$)/g, "taman");
+    }
+
+    function reading(value, unit) {
+      return value == null ? "" : `${value} ${unit}`;
+    }
+
+    function resultRow(feature) {
+      const row = document.createElement("li");
+      const p = feature.properties;
+      const title = document.createElement("strong");
+      title.textContent = p.Station || p.Location || p.Headline || "Report";
+      row.append(title);
+      if ($("feed").value === "flood-news" || $("feed").value === "x-flood") {
+        textLine(row, p.Headline, "");
+        textLine(row, [p.Sources, p.Language, p["Published (MYT)"]].filter(Boolean).join(" · "), "metadata");
+      } else {
+        const metric = $("feed").value;
+        const value = metric === "rain" ? reading(p["Rain last hour (mm)"], "mm last hour")
+          : reading(p["Water level (m)"], "m");
+        textLine(row, [p.District, value, p.Status].filter(Boolean).join(" · "), "");
+        textLine(row, [p["Station code"], p["Reading time (MYT)"]].filter(Boolean).join(" · "), "metadata");
+        textLine(row, p["Water-level notice"] || p["Rainfall notice"] || p["Siren message"], "metadata");
+      }
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+      const coordinates = feature.geometry?.type === "Point" && feature.geometry.coordinates;
+      if (Array.isArray(coordinates) && coordinates.length >= 2 && coordinates.slice(0, 2).every(Number.isFinite)) {
+        const zoom = document.createElement("button");
+        zoom.type = "button";
+        zoom.textContent = "Zoom to location";
+        zoom.addEventListener("click", () => {
+          focused = coordinates.slice(0, 2);
+          reloadMap();
+          if (window.matchMedia("(max-width: 720px)").matches) map.scrollIntoView({ block: "start" });
+        });
+        actions.append(zoom);
+      }
+      const article = p["Read latest report"];
+      if (typeof article === "string" && /^https:\/\//i.test(article)) {
+        const link = document.createElement("a");
+        link.href = article;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Read report";
+        actions.append(link);
+      }
+      if (actions.childElementCount) row.append(actions);
+      return row;
+    }
+
+    function showRecords() {
+      const query = searchText($("search").value.trim());
+      const matches = records.filter(({ properties: p }) => [p.Station, p.Location, p.District, p["Station code"], p.Headline]
+        .some(value => searchText(value).includes(query)));
+      $("results").replaceChildren(...matches.slice(0, visible).map(resultRow));
+      $("more").hidden = matches.length <= visible;
+      if (lastLoaded) {
+        const count = matches.length === 1 ? "1 matching result" : `${matches.length} matching results`;
+        $("status").textContent = `${count} · refreshed ${clock.format(lastLoaded)} MYT`;
+      }
+    }
+
+    async function refreshRecords(updateMap = false) {
+      activeRequest?.abort();
+      const current = activeRequest = new AbortController();
+      $("refresh").disabled = true;
+      const feed = $("feed").value;
+      const paths = feed === "flood-news" ? ["flood-news", "flood-news-areas"]
+        : feed === "x-flood" ? ["x-flood", "x-flood-areas"]
+        : [feed];
+      try {
+        const collections = await Promise.all(paths.map(async name => {
+          const response = await fetch(`/map/${name}.geojson`, { signal: current.signal, cache: "no-store" });
+          if (!response.ok) throw new Error("Feed unavailable");
+          const collection = await response.json();
+          if (!Array.isArray(collection.features)) throw new Error("Invalid feed");
+          return collection.features;
+        }));
+        if (current.signal.aborted) return;
+        records = collections.flat();
+        lastLoaded = new Date();
+        showRecords();
+        if (updateMap) reloadMap();
+      } catch (error) {
+        if (!current.signal.aborted) {
+          $("status").textContent = lastLoaded
+            ? "Refresh failed. Showing the previous results."
+            : "This feed is temporarily unavailable.";
+        }
+      } finally {
+        if (activeRequest === current) {
+          activeRequest = null;
+          $("refresh").disabled = false;
+        }
+      }
+    }
+
+    $("feed").addEventListener("change", () => {
+      focused = null;
+      visible = pageSize;
+      records = [];
+      lastLoaded = null;
+      const isNews = $("feed").value === "flood-news" || $("feed").value === "x-flood";
+      $("search").value = "";
+      $("search-label").textContent = isNews ? "Find a report" : "Find a station";
+      $("search").placeholder = isNews ? "Location or headline" : "Station name, code or district";
+      $("status").textContent = "Loading saved records…";
+      showRecords();
+      reloadMap();
+      void refreshRecords();
+    });
+    $("search").addEventListener("input", () => { visible = pageSize; showRecords(); });
+    $("more").addEventListener("click", () => { visible += pageSize; showRecords(); });
+    $("refresh").addEventListener("click", () => void refreshRecords(true));
+    window.setInterval(() => { if (!document.hidden && !activeRequest) void refreshRecords(); }, 60_000);
+    void refreshRecords();
+  </script>
+</body>
+</html>
