@@ -16,9 +16,10 @@ JPS_LAYERS = {
 }
 NEWS_LAYERS = {'selangor-flood-news': 'flood-news', 'selangor-flood-news-areas': 'flood-news-areas'}
 SOCIAL_LAYERS = {'selangor-x-flood': 'x-flood', 'selangor-x-flood-areas': 'x-flood-areas'}
+POTHOLE_LAYERS = {'selangor-potholes': 'potholes'}
 CONTEXT_LAYERS = {'selangor-jps-rivers', 'selangor-district-boundaries', 'jps-camera-locations', 'selangor-state-mask'}
-PUBLIC_LAYERS = JPS_LAYERS.keys() | NEWS_LAYERS.keys() | SOCIAL_LAYERS.keys() | CONTEXT_LAYERS
-PUBLIC_FEEDS = set(JPS_LAYERS.values()) | {'flood-news', 'x-flood'}
+PUBLIC_LAYERS = JPS_LAYERS.keys() | NEWS_LAYERS.keys() | SOCIAL_LAYERS.keys() | POTHOLE_LAYERS.keys() | CONTEXT_LAYERS
+PUBLIC_FEEDS = set(JPS_LAYERS.values()) | {'flood-news', 'x-flood', 'potholes'}
 MONITORING_PLUGIN = 'selangor-monitoring-dashboard'
 FULL_WEB_LAYERS = PUBLIC_LAYERS | {'selangor-district-rainfall-live-layer'}
 FULL_WEB_PROJECT_FIELDS = (
@@ -44,11 +45,11 @@ def hosted_project(base):
             continue
         layer = deepcopy(old_layer)
         layer.pop('groupId', None)
-        feed = JPS_LAYERS.get(layer_id) or NEWS_LAYERS.get(layer_id) or SOCIAL_LAYERS.get(layer_id)
+        feed = JPS_LAYERS.get(layer_id) or NEWS_LAYERS.get(layer_id) or SOCIAL_LAYERS.get(layer_id) or POTHOLE_LAYERS.get(layer_id)
         if feed:
             layer.pop('geojson', None)
             layer['source'] = {'type': 'geojson', 'url': f'{base}/map/{feed}.geojson'}
-            interval = 60 if layer_id in JPS_LAYERS or layer_id in SOCIAL_LAYERS else 30
+            interval = 60 if layer_id in JPS_LAYERS or layer_id in SOCIAL_LAYERS or layer_id in POTHOLE_LAYERS else 30
             layer['connection'] = {'layerId': layer_id, 'interval': interval,
                                    'lastSyncedAt': None, 'lastError': None, 'onFailure': 'keep-last'}
             layer['metadata'] = {'refresh': {'enabled': True, 'intervalMs': interval * 1000}}
@@ -79,7 +80,7 @@ def full_web_view(project, base):
     view = dict(project)
     hosted_feeds = {
         layer: {'type': 'geojson', 'url': f'{base}/full/{feed}.geojson'}
-        for layer, feed in (NEWS_LAYERS | SOCIAL_LAYERS).items()
+        for layer, feed in (NEWS_LAYERS | SOCIAL_LAYERS | POTHOLE_LAYERS).items()
     }
     view['layers'] = [dict(layer, source=hosted_feeds[layer['id']]) if layer['id'] in hosted_feeds else layer
                       for layer in project['layers']]
@@ -90,11 +91,11 @@ def hosted_view(project, feed=None, focus=None):
     """Set the visible measurement layer and initial camera for one web view."""
     view = dict(project)
     if feed in PUBLIC_FEEDS:
-        selected = next(layer_id for layer_id, name in (JPS_LAYERS | NEWS_LAYERS | SOCIAL_LAYERS).items() if name == feed)
+        selected = next(layer_id for layer_id, name in (JPS_LAYERS | NEWS_LAYERS | SOCIAL_LAYERS | POTHOLE_LAYERS).items() if name == feed)
         view['selectedLayerId'] = selected
         view['layers'] = [
-            dict(layer, visible=(layer['id'] == selected or layer['id'] in NEWS_LAYERS or layer['id'] in SOCIAL_LAYERS))
-            if layer['id'] in JPS_LAYERS or (feed == 'flood-news' and layer['id'] in NEWS_LAYERS) or (feed == 'x-flood' and layer['id'] in SOCIAL_LAYERS) else layer
+            dict(layer, visible=(layer['id'] == selected or layer['id'] in NEWS_LAYERS or layer['id'] in SOCIAL_LAYERS or layer['id'] in POTHOLE_LAYERS))
+            if layer['id'] in JPS_LAYERS or (feed == 'flood-news' and layer['id'] in NEWS_LAYERS) or (feed == 'x-flood' and layer['id'] in SOCIAL_LAYERS) or (feed == 'potholes' and layer['id'] in POTHOLE_LAYERS) else layer
             for layer in project['layers']
         ]
     if focus is not None:

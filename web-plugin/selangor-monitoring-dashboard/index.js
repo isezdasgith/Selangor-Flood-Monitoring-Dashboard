@@ -266,9 +266,11 @@ function monitoringOverlays(app) {
   ];
   const newsIds = feeds.map(([id]) => id);
   const socialIds = ["selangor-x-flood", "selangor-x-flood-areas"];
+  const potholeIds = ["selangor-potholes"];
   const endpoint = RELAY;
   const hasNews = newsIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
   const hasSocial = socialIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
+  const hasPotholes = potholeIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
   const controls = [];
   const stop = new AbortController();
 
@@ -290,6 +292,7 @@ function monitoringOverlays(app) {
   layerToggle("Cameras", [cameraId]);
   if (hasNews) layerToggle("Flood news", newsIds);
   if (hasSocial) layerToggle("Social Media News", socialIds);
+  if (hasPotholes) layerToggle("Potholes", potholeIds);
   const map = controls.length ? app.getMap?.() ?? app.getMapboxMap?.() : undefined;
   const syncToggles = () => controls.forEach(({sync}) => sync());
 
@@ -989,6 +992,7 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
       district.dispatchEvent(new Event("change", {bubbles: true}));
       setLayerToggleByName("Flood news", wanted.has("news"));
       setLayerToggleByName("Social Media News", wanted.has("social"));
+      setLayerToggleByName("Potholes", wanted.has("potholes"));
       setLayerToggleByName("Cameras", wanted.has("cameras"));
       if (forecastToggle) {
         const box = forecastToggle.querySelector("input[type='checkbox']");
@@ -1017,7 +1021,44 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
       m?.on?.("move", repositionVizLabels);
       m?.on?.("resize", repositionVizLabels);
       m?.on?.("styledata", syncVizOnStyle);
-      window.__selangorDashboardViz = {apply: applyVizSpec, clear: clearVizOverlay};
+      function pickPointOnMap(callback) {
+        const mapInstance = vizMap();
+        if (!mapInstance?.on) return () => {};
+        const canvas = mapInstance.getCanvas?.();
+        const prevCursor = canvas?.style.cursor || "";
+        if (canvas) canvas.style.cursor = "crosshair";
+        const handler = (ev) => {
+          if (canvas) canvas.style.cursor = prevCursor;
+          mapInstance.off("click", handler);
+          if (ev?.lngLat) callback(ev.lngLat.lng, ev.lngLat.lat);
+        };
+        mapInstance.on("click", handler);
+        return () => {
+          if (canvas) canvas.style.cursor = prevCursor;
+          mapInstance.off("click", handler);
+        };
+      }
+      async function refreshPotholesLayer(lon, lat) {
+        try {
+          setLayerToggleByName("Potholes", true);
+          const feedUrl = RELAY + "/potholes.geojson";
+          const res = await fetch(feedUrl, {cache: "no-store"});
+          if (res.ok) {
+            const fc = await res.json();
+            if (fc?.type === "FeatureCollection") app.updateGeoJsonLayer?.("selangor-potholes", fc);
+          }
+          if (Number.isFinite(lon) && Number.isFinite(lat)) {
+            const mapInstance = vizMap();
+            if (mapInstance?.easeTo) mapInstance.easeTo({center: [lon, lat], zoom: 14, duration: 850});
+          }
+        } catch {}
+      }
+      window.__selangorDashboardViz = {
+        apply: applyVizSpec,
+        clear: clearVizOverlay,
+        pickPoint: pickPointOnMap,
+        refreshPotholes: refreshPotholesLayer,
+      };
       updateLayers();
       if (!app.nativeFetch && !webEnabled) {
         latestStatus += " On the web, start the local relay and click Refresh.";

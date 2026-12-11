@@ -52,6 +52,7 @@
         <option value="sirenStations">Siren stations</option>
         <option value="flood-news">Flood news</option>
         <option value="x-flood">Social Media News (X)</option>
+        <option value="potholes">Potholes (Road hazards)</option>
       </select>
       <label for="search" id="search-label">Find a station</label>
       <input id="search" type="search" placeholder="Station name, code or district" autocomplete="off">
@@ -109,9 +110,9 @@
       const title = document.createElement("strong");
       title.textContent = p.Station || p.Location || p.Headline || "Report";
       row.append(title);
-      if ($("feed").value === "flood-news" || $("feed").value === "x-flood") {
+      if ($("feed").value === "flood-news" || $("feed").value === "x-flood" || $("feed").value === "potholes") {
         textLine(row, p.Headline, "");
-        textLine(row, [p.Sources, p.Language, p["Published (MYT)"]].filter(Boolean).join(" · "), "metadata");
+        textLine(row, [p.Verification || p.Sources, p.Severity || p.Language, p["Reported (MYT)"] || p["Published (MYT)"]].filter(Boolean).join(" · "), "metadata");
       } else {
         const metric = $("feed").value;
         const value = metric === "rain" ? reading(p["Rain last hour (mm)"], "mm last hour")
@@ -134,7 +135,7 @@
         });
         actions.append(zoom);
       }
-      const article = p["Read latest report"];
+      const article = p["Read latest report"] || p["View photo or post"];
       if (typeof article === "string" && /^https:\/\//i.test(article)) {
         const link = document.createElement("a");
         link.href = article;
@@ -199,7 +200,7 @@
       visible = pageSize;
       records = [];
       lastLoaded = null;
-      const isNews = $("feed").value === "flood-news" || $("feed").value === "x-flood";
+      const isNews = $("feed").value === "flood-news" || $("feed").value === "x-flood" || $("feed").value === "potholes";
       $("search").value = "";
       $("search-label").textContent = isNews ? "Find a report" : "Find a station";
       $("search").placeholder = isNews ? "Location or headline" : "Station name, code or district";

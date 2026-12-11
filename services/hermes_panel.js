@@ -20,6 +20,97 @@
   }
   const conversation = [];
   const configured = root.dataset.configured === 'true';
+  const SIZE_KEY = 'selangor-hermes-chat-size';
+
+  // Ensure resizable chatbox styles & drag handles exist even if index.html was cached by the service worker.
+  function setupResizableChat() {
+    if (!document.getElementById('selangor-hermes-resize-style')) {
+      const style = document.createElement('style');
+      style.id = 'selangor-hermes-resize-style';
+      style.textContent = `
+        #selangor-hermes .hermes-card {
+          position: relative;
+          min-width: 18rem;
+          min-height: 16rem;
+          max-width: calc(100vw - 2rem);
+          max-height: calc(100dvh - 5rem);
+        }
+        #selangor-hermes .hermes-resize-left,
+        #selangor-hermes .hermes-resize-top,
+        #selangor-hermes .hermes-resize-tl {
+          position: absolute;
+          z-index: 5;
+          touch-action: none;
+        }
+        #selangor-hermes .hermes-resize-left { top: 12px; bottom: 0; left: -4px; width: 9px; cursor: ew-resize; }
+        #selangor-hermes .hermes-resize-top { top: -4px; left: 12px; right: 0; height: 9px; cursor: ns-resize; }
+        #selangor-hermes .hermes-resize-tl { top: -4px; left: -4px; width: 16px; height: 16px; cursor: nwse-resize; border-top-left-radius: .65rem; }
+        #selangor-hermes .hermes-resize-tl::after {
+          content: "";
+          position: absolute;
+          top: 5px; left: 5px;
+          width: 7px; height: 7px;
+          border-top: 2px solid #6b88a3;
+          border-left: 2px solid #6b88a3;
+          border-top-left-radius: 2px;
+          opacity: .75;
+        }
+        #selangor-hermes .hermes-resize-tl:hover::after { border-color: #9bd8ff; opacity: 1; }
+      `;
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    const clampWidth = (w) => Math.max(260, Math.min(Math.round(w), Math.max(260, window.innerWidth - 32)));
+    const clampHeight = (h) => Math.max(240, Math.min(Math.round(h), Math.max(240, window.innerHeight - 80)));
+
+    try {
+      const saved = JSON.parse(window.localStorage.getItem(SIZE_KEY) || 'null');
+      if (saved && Number.isFinite(saved.w) && Number.isFinite(saved.h)) {
+        panel.style.width = `${clampWidth(saved.w)}px`;
+        panel.style.height = `${clampHeight(saved.h)}px`;
+      }
+    } catch {}
+
+    const attachHandle = (className, axes) => {
+      if (panel.querySelector(`.${className}`)) return;
+      const handle = document.createElement('div');
+      handle.className = className;
+      handle.title = 'Drag to resize Ask Hermes';
+      handle.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        handle.setPointerCapture?.(event.pointerId);
+        const startX = event.clientX;
+        const startY = event.clientY;
+        const rect = panel.getBoundingClientRect();
+        const startW = rect.width;
+        const startH = rect.height;
+
+        const onMove = (moveEvent) => {
+          if (axes.includes('w')) panel.style.width = `${clampWidth(startW + (startX - moveEvent.clientX))}px`;
+          if (axes.includes('h')) panel.style.height = `${clampHeight(startH + (startY - moveEvent.clientY))}px`;
+        };
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          try {
+            const finalRect = panel.getBoundingClientRect();
+            window.localStorage.setItem(SIZE_KEY, JSON.stringify({ w: Math.round(finalRect.width), h: Math.round(finalRect.height) }));
+          } catch {}
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+      panel.append(handle);
+    };
+
+    attachHandle('hermes-resize-left', 'w');
+    attachHandle('hermes-resize-top', 'h');
+    attachHandle('hermes-resize-tl', 'wh');
+  }
+  setupResizableChat();
 
   function showChat(visible, focus = false) {
     panel.hidden = !visible;

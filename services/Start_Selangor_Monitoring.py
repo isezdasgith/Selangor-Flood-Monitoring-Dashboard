@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import os
 
 import Flood_News_Collector as news
+import Pothole_Collector as potholes
 import X_Flood_Collector as x_flood
 from hosted_map import JpsMap
 from monitoring_http import DashboardServer, LOCAL_PORT, PUBLIC_PORT, collect_jps
@@ -48,12 +49,18 @@ def main():
         with ExitStack() as resources:
             collector = news.Collector(store=store)
             x_collector = x_flood.XCollector(store=store, token=x_token, demo=args.x_demo)
+            pothole_collector = potholes.PotholeCollector(store=store, places=x_collector.places, token=x_token, demo=args.x_demo)
             renderer = JpsMap(store)
-            local = resources.enter_context(DashboardServer(LOCAL_PORT, store, collector, renderer, x_collector=x_collector))
-            viewer = resources.enter_context(DashboardServer(PUBLIC_PORT, store, collector, renderer, base, x_collector=x_collector))
+            local = resources.enter_context(DashboardServer(
+                LOCAL_PORT, store, collector, renderer, x_collector=x_collector, pothole_collector=pothole_collector
+            ))
+            viewer = resources.enter_context(DashboardServer(
+                PUBLIC_PORT, store, collector, renderer, base, x_collector=x_collector, pothole_collector=pothole_collector
+            ))
             workers = [Thread(target=collect_jps, args=(store, stop), daemon=True),
                        Thread(target=collector.run, args=(stop,), daemon=True),
-                       Thread(target=x_collector.run, args=(stop,), daemon=True)]
+                       Thread(target=x_collector.run, args=(stop,), daemon=True),
+                       Thread(target=pothole_collector.run, args=(stop,), daemon=True)]
             servers = [Thread(target=server.serve_forever, daemon=True) for server in (local, viewer)]
             for thread in workers + servers:
                 thread.start()
@@ -62,6 +69,7 @@ def main():
             if viewer.web_dist.joinpath('index.html').is_file():
                 print(f'Full GeoLibre dashboard: {base}/full/', flush=True)
             print(f'Social Media News (X): {x_collector.status}', flush=True)
+            print(f'Pothole Monitoring: {pothole_collector.status}', flush=True)
             if not renderer.node:
                 print("Node.js is required for the web viewer's JPS layers. Local GeoLibre can still use the saved feeds.", flush=True)
             print('Keep this window open while collecting. Press Ctrl+C to stop.', flush=True)

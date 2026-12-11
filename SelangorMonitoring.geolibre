@@ -359193,6 +359193,101 @@
       }
     },
     {
+      "id": "selangor-potholes",
+      "name": "Potholes · road hazards",
+      "type": "geojson",
+      "visible": true,
+      "opacity": 1,
+      "source": {
+        "type": "geojson",
+        "url": "http://127.0.0.1:8781/potholes.geojson"
+      },
+      "style": {
+        "minZoom": 0,
+        "maxZoom": 24,
+        "strokeWidthUnit": "pixels",
+        "simpleStyleEnabled": true,
+        "fillColor": "#f59e0b",
+        "strokeColor": "#1f1305",
+        "circleRadius": 7.5,
+        "fillOpacity": 1,
+        "strokeWidth": 2.2,
+        "strokeOpacity": 1
+      },
+      "metadata": {
+        "refresh": {
+          "enabled": true,
+          "intervalMs": 60000
+        },
+        "sourceKind": "geojson-url"
+      },
+      "connection": {
+        "layerId": "selangor-potholes",
+        "interval": 60,
+        "lastSyncedAt": null,
+        "lastError": null,
+        "onFailure": "keep-last"
+      },
+      "popup": {
+        "titleField": "Location",
+        "hover": true,
+        "showFeatureId": false,
+        "fields": [
+          {
+            "field": "Verification",
+            "hover": true
+          },
+          {
+            "field": "Severity",
+            "hover": true
+          },
+          {
+            "field": "Headline",
+            "hover": true
+          },
+          {
+            "field": "Description",
+            "hover": false
+          },
+          {
+            "field": "AI confidence",
+            "hover": false
+          },
+          {
+            "field": "AI assessment",
+            "hover": false
+          },
+          {
+            "field": "District",
+            "hover": false
+          },
+          {
+            "field": "Reported (MYT)",
+            "hover": true
+          },
+          {
+            "field": "Report age",
+            "hover": false
+          },
+          {
+            "field": "Location precision",
+            "hover": false
+          },
+          {
+            "field": "Source",
+            "hover": false
+          },
+          {
+            "field": "View photo or post",
+            "kind": "link",
+            "format": {
+              "linkLabel": "Open photo or X post"
+            }
+          }
+        ]
+      }
+    },
+    {
       "id": "jps-camera-locations",
       "name": "JPS cameras",
       "type": "geojson",
@@ -372450,6 +372545,18 @@
         4,
         2
       ]
+    },
+    "selangor-potholes": {
+      "minZoom": 0,
+      "maxZoom": 24,
+      "strokeWidthUnit": "pixels",
+      "simpleStyleEnabled": true,
+      "fillColor": "#f59e0b",
+      "strokeColor": "#1f1305",
+      "circleRadius": 7.5,
+      "fillOpacity": 1,
+      "strokeWidth": 2.2,
+      "strokeOpacity": 1
     }
   },
   "preferences": {
@@ -372546,6 +372653,9 @@
         "hidden": true
       },
       "selangor-x-flood-areas": {
+        "hidden": true
+      },
+      "selangor-potholes": {
         "hidden": true
       }
     },
@@ -372665,6 +372775,27 @@
             "color": "#94a3b8"
           }
         ]
+      },
+      "custom:potholes": {
+        "title": "Potholes · road hazards (14d)",
+        "items": [
+          {
+            "label": "Severe (AI verified)",
+            "color": "#ef4444"
+          },
+          {
+            "label": "Moderate (AI verified)",
+            "color": "#f97316"
+          },
+          {
+            "label": "Minor (AI verified)",
+            "color": "#eab308"
+          },
+          {
+            "label": "Unverified / pending",
+            "color": "#f59e0b"
+          }
+        ]
       }
     },
     "panelVisible": true
@@ -372689,7 +372820,8 @@
       "selangor-flood-news-areas",
       "jps-camera-locations",
       "selangor-x-flood",
-      "selangor-x-flood-areas"
+      "selangor-x-flood-areas",
+      "selangor-potholes"
     ],
     "controls": {
       "globe": false

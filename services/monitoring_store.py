@@ -63,6 +63,19 @@ X_UPSERT = '''
         published_at = EXCLUDED.published_at, report = EXCLUDED.report, geom = EXCLUDED.geom
     WHERE selangor_monitoring.x_flood_reports.report IS DISTINCT FROM EXCLUDED.report
 '''
+POTHOLE_UPSERT = '''
+    INSERT INTO selangor_monitoring.pothole_reports
+        (report_id, source_kind, url, road_name, district, severity, verification_status,
+         ai_confidence, ai_reason, language, published_at, first_collected_at,
+         photo_mime, photo_bytes, report, geom)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, ST_SetSRID(ST_MakePoint(%s, %s), 4326))
+    ON CONFLICT (report_id) DO UPDATE SET
+        road_name = EXCLUDED.road_name, district = EXCLUDED.district, severity = EXCLUDED.severity,
+        verification_status = EXCLUDED.verification_status, ai_confidence = EXCLUDED.ai_confidence,
+        ai_reason = EXCLUDED.ai_reason, report = EXCLUDED.report,
+        geom = COALESCE(EXCLUDED.geom, selangor_monitoring.pothole_reports.geom)
+    WHERE selangor_monitoring.pothole_reports.report IS DISTINCT FROM EXCLUDED.report
+'''
 
 
 def utc_now():
@@ -325,6 +338,88 @@ class MonitoringStore:
                 ORDER BY published_at DESC, post_id DESC
             ''', (since,)).fetchall()
             return [row['report'] for row in rows]
+
+    def feed_json(self, key):
+        with self.connect() as database:
+            row = database.execute('SELECT payload FROM selangor_monitoring.feed_state WHERE feed = %s', (key,)).fetchone()
+            return row['payload'] if row else None
+
+    def save_feed_json(self, key, payload, collected):
+        with self.connect() as database:
+            database.execute(FEED_UPSERT, (key, collected, Jsonb(payload)))
+
+    def save_pothole_reports(self, items, collected):
+        if not items:
+            return
+        params = []
+        for item in items:
+            published = source_time(item.get('published')) or collected
+            coords = item.get('coordinates') or (None, None)
+            lon, lat = point(coords[0], coords[1]) if len(coords) == 2 else (None, None)
+            params.append((
+                str(item['report_id']),
+                str(item.get('source_kind') or 'x_social'),
+                str(item.get('url') or ''),
+                str(item.get('road_name') or ''),
+                str(item.get('district') or ''),
+                str(item.get('severity') or 'Unverified'),
+                str(item.get('verification_status') or 'Unverified'),
+                item.get('ai_confidence'),
+                item.get('ai_reason'),
+                str(item.get('language') or 'unknown'),
+                published,
+                collected,
+                item.get('photo_mime'),
+                item.get('photo_bytes'),
+                Jsonb({k: v for k, v in item.items() if k != 'photo_bytes'}),
+                lon,
+                lat,
+            ))
+        with self.connect() as database, database.cursor() as cursor:
+            cursor.executemany(POTHOLE_UPSERT, params)
+
+    def recent_potholes(self, since):
+        with self.connect() as database:
+            rows = database.execute('''
+                SELECT report_id, report
+                FROM selangor_monitoring.pothole_reports
+                WHERE published_at >= %s
+                ORDER BY published_at DESC, report_id DESC
+            ''', (since,)).fetchall()
+            return [row['report'] for row in rows]
+
+    def pothole_photo(self, report_id):
+        with self.connect() as database:
+            return database.execute('''
+                SELECT photo_mime, photo_bytes
+                FROM selangor_monitoring.pothole_reports
+                WHERE report_id = %s AND photo_bytes IS NOT NULL
+            ''', (report_id,)).fetchone()
+
+    def pothole_query(self, start, end, limit, *, district=None, place=None, severity=None, source_kind=None):
+        with self.connect() as database:
+            return database.execute('''
+                SELECT report_id, source_kind, url, road_name, district, severity,
+                       verification_status, ai_confidence, ai_reason, language,
+                       published_at, first_collected_at,
+                       report ->> 'headline' AS headline,
+                       report ->> 'description' AS description,
+                       report -> 'coordinates' AS coordinates
+                FROM selangor_monitoring.pothole_reports
+                WHERE (%s::timestamptz IS NULL OR published_at >= %s::timestamptz)
+                  AND (%s::timestamptz IS NULL OR published_at <= %s::timestamptz)
+                  AND (%s::text IS NULL OR upper(district) = upper(%s))
+                  AND (%s::text IS NULL OR lower(severity) = lower(%s))
+                  AND (%s::text IS NULL OR lower(source_kind) = lower(%s))
+                  AND (%s::text IS NULL OR (
+                      strpos(lower(road_name), lower(%s)) > 0
+                      OR strpos(lower(district), lower(%s)) > 0
+                      OR strpos(lower(coalesce(report ->> 'headline', '')), lower(%s)) > 0
+                      OR strpos(lower(coalesce(report ->> 'description', '')), lower(%s)) > 0
+                  ))
+                ORDER BY published_at DESC, report_id DESC LIMIT %s
+            ''', (start, start, end, end, district, district, severity, severity,
+                  source_kind, source_kind, place, place, place, place, place, limit)).fetchall()
 
     def history(self, station, metric, start, end, limit):
         feeds = [metric, 'territories-' + metric] if metric in OBSERVATION_FEEDS else [metric]

@@ -14,6 +14,7 @@ const toolNames = [
   'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
+  'pothole_reports',
 ];
 
 async function records(endpoint, filters) {
@@ -120,11 +121,11 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/threshold-ranking', filters));
   server.registerTool('visualize_on_map', {
-    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, cameras, forecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
+    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
     inputSchema: z.object({
       mode: z.enum(['top_rain', 'water_alerts', 'focus', 'stations']),
       district: district.optional(),
-      layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'cameras', 'forecast'])).max(9).optional(),
+      layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast'])).max(10).optional(),
       period: z.enum(['hour', 'today']).optional(),
       threshold: z.enum(['alert', 'warning', 'danger']).optional(),
       limit: z.number().int().min(1).max(10).optional(),
@@ -132,6 +133,17 @@ async function serveTools() {
       stations: z.array(z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i)).min(1).max(8).optional(),
     }),
   }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
+  server.registerTool('pothole_reports', {
+    description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
+    inputSchema: z.object({
+      district: district.optional(),
+      place: z.string().trim().min(2).max(100).optional(),
+      severity: z.enum(['Minor', 'Moderate', 'Severe', 'Unverified']).optional(),
+      source_kind: z.enum(['community', 'x_social']).optional(),
+      ...timeRange,
+      limit: z.number().int().min(1).max(30).default(15),
+    }),
+  }, (filters) => records('/api/pothole-reports', filters));
   await server.connect(new StdioServerTransport());
 }
 

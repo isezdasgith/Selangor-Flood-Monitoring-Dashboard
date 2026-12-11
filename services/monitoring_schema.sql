@@ -49,3 +49,25 @@ CREATE TABLE IF NOT EXISTS selangor_monitoring.x_flood_reports (
 
 CREATE INDEX IF NOT EXISTS x_flood_reports_published_at ON selangor_monitoring.x_flood_reports (published_at DESC);
 CREATE INDEX IF NOT EXISTS x_flood_reports_geom ON selangor_monitoring.x_flood_reports USING gist (geom);
+
+CREATE TABLE IF NOT EXISTS selangor_monitoring.pothole_reports (
+    report_id text PRIMARY KEY,
+    source_kind text NOT NULL,
+    url text NOT NULL,
+    road_name text NOT NULL,
+    district text NOT NULL,
+    severity text NOT NULL,
+    verification_status text NOT NULL,
+    ai_confidence integer,
+    ai_reason text,
+    language text NOT NULL,
+    published_at timestamptz NOT NULL,
+    first_collected_at timestamptz NOT NULL,
+    photo_mime text,
+    photo_bytes bytea,
+    report jsonb NOT NULL,
+    geom geometry(Point, 4326)
+);
+
+CREATE INDEX IF NOT EXISTS pothole_reports_published_at ON selangor_monitoring.pothole_reports (published_at DESC);
+CREATE INDEX IF NOT EXISTS pothole_reports_geom ON selangor_monitoring.pothole_reports USING gist (geom);

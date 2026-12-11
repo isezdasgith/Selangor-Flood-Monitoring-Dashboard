@@ -370,7 +370,7 @@ def water_alerts_overview(store, min_level, now, district=None, limit=15):
     }
 
 
-VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'cameras', 'forecast')
+VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast')
 
 
 def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None):

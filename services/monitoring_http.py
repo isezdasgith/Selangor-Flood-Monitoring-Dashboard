@@ -16,6 +16,7 @@ import re
 import socket
 
 import Flood_News_Collector as news
+import Pothole_Collector as potholes
 import jps_web_relay as jps
 from hermes_chat import CHAT_PATH, MAX_BODY_BYTES, ChatError, HermesChat
 from hosted_map import JPS_LAYERS, full_hosted_project, full_web_view, hosted_project, hosted_view
@@ -30,16 +31,20 @@ NEWS_MAP = {'/map/flood-news.geojson': 0, '/map/flood-news-areas.geojson': 1}
 LOCAL_NEWS_MAP = {'/flood-news.geojson': 0, '/flood-news-areas.geojson': 1}
 SOCIAL_MAP = {'/map/x-flood.geojson': 0, '/map/x-flood-areas.geojson': 1}
 LOCAL_SOCIAL_MAP = {'/x-flood.geojson': 0, '/x-flood-areas.geojson': 1}
+POTHOLE_REPORT_PATH = '/full/potholes/report'
+MAX_POTHOLE_BODY_BYTES = 6 * 1024 * 1024
 MAP_PATHS = {f'/map/{feed}.geojson': feed for feed in JPS_LAYERS.values()}
 WEB_DASHBOARD = Path(__file__).with_name('public_dashboard.html')
 HERMES_PANEL = Path(__file__).with_name('hermes_panel.html')
 HERMES_SCRIPT = Path(__file__).with_name('hermes_panel.js')
+POTHOLE_PANEL = Path(__file__).with_name('pothole_panel.html')
+POTHOLE_SCRIPT = Path(__file__).with_name('pothole_panel.js')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
                          '/api/flood-reports/place', '/api/station-map-action',
                          '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking', '/api/map-visualize'}
 LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
-                                             '/api/flood-reports', '/api/x-flood-reports'}
+                                             '/api/flood-reports', '/api/x-flood-reports', '/api/pothole-reports'}
 DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
 WEB_CONTENT_TYPES = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm'}
 HASHED_WEB_ASSET = re.compile(r'assets/[^/]+-[A-Za-z0-9_-]{8}\.[a-z0-9]+', re.IGNORECASE)
@@ -100,10 +105,11 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
+        self.pothole_collector = pothole_collector
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -178,7 +184,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.server.public_base:
             path = urlsplit(self.path).path
             allowed = (self.headers.get('Origin') in jps.ORIGINS
-                       and (path in MAP_PATHS or path in NEWS_MAP or path in SOCIAL_MAP or path == '/project.geolibre.json'))
+                       and (path in MAP_PATHS or path in NEWS_MAP or path in SOCIAL_MAP
+                            or path == '/map/potholes.geojson' or path == '/project.geolibre.json'))
         else:
             allowed = self.is_local()
         self.send(204 if allowed else 403)
@@ -186,6 +193,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.server.public_base and self.path == CHAT_PATH:
             self.post_hermes_chat()
+            return
+        if self.server.public_base and self.path == POTHOLE_REPORT_PATH:
+            self.post_pothole_report()
             return
         if self.server.public_base or self.path != '/refresh' or not self.is_local():
             self.send(404, 'Page not found.')
@@ -225,6 +235,60 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.json({'error': 'Timed out reading the question.'}, status=408)
         except ValueError:
             self.json({'error': 'Invalid JSON conversation.'}, status=400)
+
+    def post_pothole_report(self):
+        if self.server.pothole_collector is None:
+            self.json({'error': 'Pothole reporting is unavailable.'}, status=503)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= length <= MAX_POTHOLE_BODY_BYTES:
+                raise potholes.PotholeError(413, 'Photo upload is empty or exceeds the 4 MB limit.')
+            self.connection.settimeout(15)
+            try:
+                raw = self.rfile.read(length)
+            finally:
+                self.connection.settimeout(None)
+            if self.headers.get('Origin') != self.full_web_origin():
+                raise potholes.PotholeError(403, 'Submit pothole reports from the dashboard.')
+            if self.headers.get_content_type() != 'application/json':
+                raise potholes.PotholeError(415, 'Expected a JSON pothole report.')
+            body = json.loads(raw)
+            report = self.server.pothole_collector.submit_community_report(body)
+            self.json({'report': report}, status=201)
+        except potholes.PotholeError as error:
+            self.json({'error': str(error)}, status=error.status)
+        except TimeoutError:
+            self.json({'error': 'Timed out reading the uploaded photo.'}, status=408)
+        except ValueError:
+            self.json({'error': 'Invalid pothole submission JSON.'}, status=400)
+
+    def pothole_map(self, public_origin=''):
+        if self.server.pothole_collector is None:
+            self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
+            return
+        self.json(self.server.pothole_collector.geojson(public_origin=public_origin), geo=True)
+
+    def send_pothole_photo(self, report_id):
+        report_id = report_id.split('.', 1)[0]
+        if self.server.pothole_collector is None or not re.fullmatch(r'comm-[a-f0-9]{16}', report_id):
+            self.send(404, 'Photo not found.')
+            return
+        photo = self.server.pothole_collector.get_photo(report_id)
+        if not photo or not photo.get('photo_bytes'):
+            self.send(404, 'Photo not found.')
+            return
+        raw = bytes(photo['photo_bytes'])
+        self.send_response(200)
+        self.send_header('Content-Type', photo.get('photo_mime') or 'image/jpeg')
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def news_map(self, index):
         data = self.server.store.news_state() or {'reports': {}}
@@ -296,7 +360,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not (self.server.web_dist / 'index.html').is_file():
                 self.send(503, 'Build GeoLibre Web before opening this dashboard.')
                 return
-            query = urlencode({'url': self.full_web_origin() + '/full/project.geolibre.json', 'theme': 'dark'})
+            query = urlencode({
+                'url': self.full_web_origin() + '/full/project.geolibre.json',
+                'theme': 'dark',
+                'panels': 'collapsed',
+            })
             self.send_response(302)
             self.send_header('Location', '/full/index.html?' + query)
             self.send_header('Cache-Control', 'no-store')
@@ -312,14 +380,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(LOCAL_NEWS_MAP[resource])
         elif resource in LOCAL_SOCIAL_MAP:
             self.social_map(LOCAL_SOCIAL_MAP[resource])
+        elif resource == '/potholes.geojson':
+            self.pothole_map(public_origin=self.full_web_origin())
+        elif resource.startswith('/pothole-photo/'):
+            self.send_pothole_photo(resource.removeprefix('/pothole-photo/'))
         elif resource == '/index.html' and (self.server.web_dist / 'index.html').is_file():
             index = (self.server.web_dist / 'index.html').read_text(encoding='utf-8')
             panel = HERMES_PANEL.read_text(encoding='utf-8').replace(
                 '__HERMES_CONFIGURED__', 'true' if self.server.hermes_chat.configured else 'false'
             )
-            self.send(200, index.replace('</body>', panel + '\n</body>', 1), 'text/html; charset=utf-8', compress=True)
+            pothole_ui = POTHOLE_PANEL.read_text(encoding='utf-8') if POTHOLE_PANEL.is_file() else ''
+            self.send(200, index.replace('</body>', panel + '\n' + pothole_ui + '\n</body>', 1), 'text/html; charset=utf-8', compress=True)
         elif resource == '/hermes-panel.js':
             self.send(200, HERMES_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/pothole-panel.js' and POTHOLE_SCRIPT.is_file():
+            self.send(200, POTHOLE_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/geolibre-runtime-config.js':
             # GeoLibre deliberately excludes runtime config from the PWA precache.
             config = self.server.web_dist / 'geolibre-runtime-config.js'
@@ -346,6 +421,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(NEWS_MAP[path])
         elif path in SOCIAL_MAP:
             self.social_map(SOCIAL_MAP[path])
+        elif path == '/map/potholes.geojson':
+            self.pothole_map(public_origin=self.full_web_origin())
+        elif path.startswith('/map/pothole-photo/'):
+            self.send_pothole_photo(path.removeprefix('/map/pothole-photo/'))
         else:
             self.send(404, 'Page not found.')
 
@@ -358,6 +437,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             }, 'flood_news_last_check': self.server.collector.snapshot()['checked']}
             if self.server.x_collector is not None:
                 status['x_flood'] = self.server.x_collector.snapshot()
+            if self.server.pothole_collector is not None:
+                status['potholes'] = self.server.pothole_collector.snapshot()
             self.json(status)
         elif path in FEEDS.values():
             self.saved_feed(path.rsplit('/', 1)[1])
@@ -365,6 +446,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(LOCAL_NEWS_MAP[path])
         elif path in LOCAL_SOCIAL_MAP:
             self.social_map(LOCAL_SOCIAL_MAP[path])
+        elif path == '/potholes.geojson':
+            self.pothole_map(public_origin=f'http://127.0.0.1:{PUBLIC_PORT}')
         elif path == '/api/jps-stations':
             args = parse_qs(query, max_num_fields=4)
             text = args.get('query', [''])[0].strip()
@@ -410,6 +493,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.json({
                 'source': 'X (Social Media) · unverified',
                 'rows': store.social_reports(start, end, limit, place=place, language=language),
+            })
+        elif path == '/api/pothole-reports':
+            args, start, end, limit = history_parameters(query, default_limit=15)
+            if not 1 <= limit <= 30:
+                raise ValueError('Choose 1 to 30 saved pothole reports.')
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            place = args.get('place', [''])[0].strip() or None
+            if place is not None and not 2 <= len(place) <= 100:
+                raise ValueError('Supply a road or place name between 2 and 100 characters.')
+            severity = args.get('severity', [''])[0].strip() or None
+            if severity is not None and severity.lower() not in {'minor', 'moderate', 'severe', 'unverified'}:
+                raise ValueError('Choose severity Minor, Moderate, Severe, or Unverified.')
+            source_kind = args.get('source_kind', [''])[0].strip().lower() or None
+            if source_kind is not None and source_kind not in {'community', 'x_social'}:
+                raise ValueError('Choose source_kind community or x_social.')
+            self.json({
+                'rows': store.pothole_query(start, end, limit, district=district, place=place,
+                                            severity=severity, source_kind=source_kind),
             })
         elif path in DASHBOARD_QUERY_PATHS:
             self.dashboard_query(path, query)

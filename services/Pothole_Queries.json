@@ -1,0 +1,96 @@
+{
+  "interval_minutes": 120,
+  "daily_post_limit": 30,
+  "budget_release_hours_myt": [
+    0,
+    8,
+    16
+  ],
+  "initial_lookback_minutes": 180,
+  "pothole_terms": [
+    "\"jalan berlubang\"",
+    "\"lubang besar\"",
+    "\"jalan rosak\"",
+    "pothole",
+    "potholes"
+  ],
+  "chinese_pothole_terms": [
+    "路洞",
+    "马路破洞",
+    "道路坑洞",
+    "路坑",
+    "路面破损"
+  ],
+  "location_groups": [
+    {
+      "name": "Selangor Urban, Councils & Highways (EN/BM)",
+      "language": "en_ms",
+      "terms": [
+        "Selangor",
+        "@JKRSelangor",
+        "@MBSA_Official",
+        "@MBPJ",
+        "@MBSJ_Official",
+        "@MPKj_Official",
+        "\"Federal Highway\"",
+        "KESAS",
+        "NKVE",
+        "LDP",
+        "\"Shah Alam\"",
+        "Klang",
+        "Petaling",
+        "Subang",
+        "Puchong",
+        "Kajang"
+      ]
+    },
+    {
+      "name": "Selangor Outer Districts & Towns (EN/BM)",
+      "language": "en_ms",
+      "terms": [
+        "Gombak",
+        "Selayang",
+        "Rawang",
+        "Ampang",
+        "Bangi",
+        "Semenyih",
+        "Banting",
+        "Sepang",
+        "Dengkil",
+        "Cyberjaya",
+        "\"Kuala Selangor\"",
+        "\"Hulu Selangor\"",
+        "\"Sabak Bernam\"",
+        "\"Kuala Langat\"",
+        "\"Hulu Langat\"",
+        "\"Sungai Buloh\"",
+        "Kapar",
+        "Meru"
+      ]
+    },
+    {
+      "name": "Selangor Potholes (ZH)",
+      "language": "zh",
+      "terms": [
+        "雪兰莪",
+        "雪州",
+        "巴生",
+        "莎阿南",
+        "沙亚南",
+        "八打灵再也",
+        "梳邦再也",
+        "蒲种",
+        "加影",
+        "士拉央",
+        "万挠",
+        "安邦",
+        "万宜",
+        "万津",
+        "雪邦",
+        "瓜雪",
+        "双溪毛糯",
+        "实达阿南"
+      ]
+    }
+  ]
+}
