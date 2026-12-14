@@ -17,9 +17,13 @@ JPS_LAYERS = {
 NEWS_LAYERS = {'selangor-flood-news': 'flood-news', 'selangor-flood-news-areas': 'flood-news-areas'}
 SOCIAL_LAYERS = {'selangor-x-flood': 'x-flood', 'selangor-x-flood-areas': 'x-flood-areas'}
 POTHOLE_LAYERS = {'selangor-potholes': 'potholes'}
+FORECAST_LAYERS = {
+    'selangor-flood-forecast-districts': 'flood-forecast-districts',
+    'selangor-flood-forecast-stations': 'flood-forecast-stations',
+}
 CONTEXT_LAYERS = {'selangor-jps-rivers', 'selangor-district-boundaries', 'jps-camera-locations', 'selangor-state-mask'}
-PUBLIC_LAYERS = JPS_LAYERS.keys() | NEWS_LAYERS.keys() | SOCIAL_LAYERS.keys() | POTHOLE_LAYERS.keys() | CONTEXT_LAYERS
-PUBLIC_FEEDS = set(JPS_LAYERS.values()) | {'flood-news', 'x-flood', 'potholes'}
+PUBLIC_LAYERS = JPS_LAYERS.keys() | NEWS_LAYERS.keys() | SOCIAL_LAYERS.keys() | POTHOLE_LAYERS.keys() | FORECAST_LAYERS.keys() | CONTEXT_LAYERS
+PUBLIC_FEEDS = set(JPS_LAYERS.values()) | {'flood-news', 'x-flood', 'potholes', 'flood-forecast'}
 MONITORING_PLUGIN = 'selangor-monitoring-dashboard'
 FULL_WEB_LAYERS = PUBLIC_LAYERS | {'selangor-district-rainfall-live-layer'}
 FULL_WEB_PROJECT_FIELDS = (
@@ -45,11 +49,12 @@ def hosted_project(base):
             continue
         layer = deepcopy(old_layer)
         layer.pop('groupId', None)
-        feed = JPS_LAYERS.get(layer_id) or NEWS_LAYERS.get(layer_id) or SOCIAL_LAYERS.get(layer_id) or POTHOLE_LAYERS.get(layer_id)
+        feed = (JPS_LAYERS.get(layer_id) or NEWS_LAYERS.get(layer_id) or SOCIAL_LAYERS.get(layer_id)
+                or POTHOLE_LAYERS.get(layer_id) or FORECAST_LAYERS.get(layer_id))
         if feed:
             layer.pop('geojson', None)
             layer['source'] = {'type': 'geojson', 'url': f'{base}/map/{feed}.geojson'}
-            interval = 60 if layer_id in JPS_LAYERS or layer_id in SOCIAL_LAYERS or layer_id in POTHOLE_LAYERS else 30
+            interval = 60 if layer_id in JPS_LAYERS or layer_id in SOCIAL_LAYERS or layer_id in POTHOLE_LAYERS or layer_id in FORECAST_LAYERS else 30
             layer['connection'] = {'layerId': layer_id, 'interval': interval,
                                    'lastSyncedAt': None, 'lastError': None, 'onFailure': 'keep-last'}
             layer['metadata'] = {'refresh': {'enabled': True, 'intervalMs': interval * 1000}}
@@ -80,7 +85,7 @@ def full_web_view(project, base):
     view = dict(project)
     hosted_feeds = {
         layer: {'type': 'geojson', 'url': f'{base}/full/{feed}.geojson'}
-        for layer, feed in (NEWS_LAYERS | SOCIAL_LAYERS | POTHOLE_LAYERS).items()
+        for layer, feed in (NEWS_LAYERS | SOCIAL_LAYERS | POTHOLE_LAYERS | FORECAST_LAYERS).items()
     }
     view['layers'] = [dict(layer, source=hosted_feeds[layer['id']]) if layer['id'] in hosted_feeds else layer
                       for layer in project['layers']]

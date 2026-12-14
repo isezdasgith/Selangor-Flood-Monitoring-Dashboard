@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import html
 import json
+import os
 from pathlib import Path
 import re
 import ssl
@@ -28,10 +29,10 @@ MYT = news.MYT
 UTC = timezone.utc
 
 SOCIAL_AGE_BANDS = (
-    (1, 'Past 24 hours', '#a855f7'),
-    (3, '1 to under 3 days', '#c084fc'),
-    (5, '3 to under 5 days', '#818cf8'),
-    (8, '5 to 7 days', '#94a3b8'),
+    (1, 'Past 24 hours', '#ff1cf7'),
+    (3, '1 to under 3 days', '#8b5cf6'),
+    (5, '3 to under 5 days', '#a3e635'),
+    (8, '5 to 7 days', '#64748b'),
 )
 
 TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -42,8 +43,31 @@ CJK_CHAR = re.compile(r'[\u4e00-\u9fff]')
 MALAY_HINT = re.compile(r'\b(?:banjir|kilat|dinaiki|ditenggelami|digenangi|air|jalan|kawasan|taman|kampung|di)\b', re.I)
 ENGLISH_HINT = re.compile(r'\b(?:flood|floods|flooding|flooded|flash|inundation|inundated|water|road|area|in|at)\b', re.I)
 
-NEGATED_FLOOD = re.compile(r'\b(?:tiada banjir|tidak banjir|tidak dinaiki air|no (?:sign of )?flood(?:ing|s)?)\b', re.I)
+NEGATED_FLOOD = re.compile(r'\b(?:tiada banjir|tidak banjir|tidak dinaiki air|no (?:sign of )?flood(?:ing|s)?|tidak lagi dilanda)\b', re.I)
 FORECAST = re.compile(r'\b(?:banjir diramal|banjir dijangka|flooding expected|flood risk|risiko banjir)\b', re.I)
+NON_INCIDENT_SOCIAL = re.compile(
+    r'\b(?:tahan\s+banting|rawang\s+jondul|tni\s+al|kodaeral|indonesia|jakarta|bandung|surabaya|'
+    r'bekasi|tangerang|depok|bogor|pemprov|pemkot|pemkab|warga\s+terdampak|'
+    r'drown\s+himself|mysiren|keadaan\s+masih\s+terkawal|berjaya\s+menyelesaikan\s+masalah\s+banjir)\b',
+    re.I,
+)
+X_FLOOD_VERIFY_PROMPT = (
+    'You filter X (Twitter) posts for a live Selangor, Malaysia flood-monitoring map. '
+    'Err on the side of KEEPING genuine flood reports: if someone is reporting an actual current/recent flood or flash flood '
+    'in Selangor (even if they also complain about politicians, warn motorists to avoid a road, or mention a burst bund/pond), '
+    'return is_active_flood=true. '
+    'Return is_active_flood=false ONLY when there is NO active/recent Selangor flood incident being reported — specifically: '
+    '(1) pure politics, mayor/MB sacking debates, or political insults/sarcasm with no ongoing flood report; '
+    '(2) jokes, memes, metaphors, casual chat, or unrelated questions; '
+    '(3) posts from Indonesia (e.g. "tahan banting", Padang, Jakarta) or other Malaysian states/countries; '
+    '(4) purely future mitigation/detention pond projects, routine drain cleaning, standby readiness ("keadaan terkawal"), '
+    'already-resolved floods, or throwbacks to old floods weeks ago; '
+    '(5) generic "Klang Valley" posts that do not name any specific Selangor area/road/town. '
+    'Also extract up to 5 specific affected Selangor locations/roads/towns mentioned (empty array if none) into "specific_locations". '
+    'Return ONLY a single JSON object with keys: '
+    '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
+    '"specific_locations" (array of strings), and "reason" (one concise sentence under 120 characters).'
+)
 
 ZH_IMPACT = re.compile(r'(?:突发水灾|闪电水灾|发生水灾|严重水灾|水灾|淹水|水淹|道路积水|严重积水|积水|河水泛滥|水位上涨|大水)')
 ZH_NEGATED = re.compile(r'(?:没有水灾|没水灾|无水灾|没有淹水|没淹水|无积水|没有积水|已退水|退水了|并非水灾)')
@@ -285,7 +309,53 @@ def extract_linked_source(post):
     return None
 
 
-def classify_post(post, places, *, demo=False):
+def verify_x_flood_post(raw_text):
+    """Stage-2 semantic check via free Gemini Flash Lite to drop politics, jokes, Indonesian posts, and non-incidents."""
+    api_key = (os.environ.get('GEMINI_API_KEY') or '').strip()
+    if not api_key:
+        return None
+    configured = (os.environ.get('SELANGOR_VISION_MODEL') or '').strip()
+    models = [configured] if configured else ['gemini-3.5-flash-lite', 'gemini-3.8-flash']
+    payload = {
+        'contents': [{'parts': [{'text': f'{X_FLOOD_VERIFY_PROMPT}\n\nPost:\n{str(raw_text or "")[:650]}'}]}],
+        'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.0},
+    }
+    encoded = json.dumps(payload).encode('utf-8')
+    for model in models:
+        if not model:
+            continue
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
+        req = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
+        try:
+            with urlopen(req, context=TLS, timeout=15) as response:
+                body = json.loads(response.read(128 * 1024))
+            parts = body.get('candidates', [{}])[0].get('content', {}).get('parts', [])
+            raw = '\n'.join(str(p.get('text') or '') for p in parts if isinstance(p, dict) and not p.get('thought')).strip()
+            if raw.startswith('```'):
+                raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.I).strip()
+            s, e = raw.find('{'), raw.rfind('}')
+            if s == -1 or e <= s:
+                continue
+            parsed = json.loads(raw[s:e + 1])
+            if not isinstance(parsed, dict) or not isinstance(parsed.get('is_active_flood'), bool):
+                continue
+            try:
+                conf = max(0, min(100, int(round(float(parsed.get('confidence', 75))))))
+            except (TypeError, ValueError):
+                conf = 75
+            locs = [str(x).strip()[:80] for x in (parsed.get('specific_locations') or []) if str(x).strip()][:5]
+            return {
+                'is_active_flood': parsed['is_active_flood'],
+                'confidence': conf,
+                'specific_locations': locs,
+                'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
+            }
+        except (OSError, HTTPError, ValueError, LookupError, TypeError):
+            continue
+    return None
+
+
+def classify_post(post, places, *, demo=False, ai_verifier=None):
     identifier = str(post['id'])
     published = parse_time(post['created_at']).astimezone(MYT)
     raw_text = html.unescape(str(post['text'] or ''))
@@ -293,27 +363,60 @@ def classify_post(post, places, *, demo=False):
     language = detect_language(text)
     matches, review = {}, set()
 
-    for line in re.split(r'[.!?。！？](?:\s+|$)|[\r\n]+', text):
-        if not line.strip():
-            continue
-        clause = news.SHELTER.split(line, maxsplit=1)[0]
-        clause = ZH_SHELTER.split(clause, maxsplit=1)[0]
-        has_latin_impact = bool(news.IMPACT.search(clause) or re.search(r'\b(?:banjir|inundation|flood(?:ed|ing|s)?)\b', clause, re.I))
-        has_zh_impact = bool(ZH_IMPACT.search(clause))
-        if not (has_latin_impact or has_zh_impact):
-            continue
-        if (news.OUT_OF_STATE.search(clause) or NEGATED_FLOOD.search(clause)
-                or FORECAST.search(clause) or news.ADVISORY.search(clause)
-                or ZH_OUT_OF_STATE.search(clause) or ZH_NEGATED.search(clause) or ZH_FORECAST.search(clause)):
-            continue
-        found, uncertain = resolve_places(clause, places)
-        review.update(uncertain)
-        precise = [place for place in found if not place.get('area') and place['precision'] == 'Named locality (approximate)']
-        selected = precise or (found if len(found) == 1 else [])
-        for place in selected:
-            matches[place['name']] = place
-        if len(found) > 1 and not selected:
-            review.update(place['name'] for place in found)
+    post_is_non_incident = bool(NON_INCIDENT_SOCIAL.search(text) or news.ADVISORY.search(text))
+    if not post_is_non_incident:
+        for line in re.split(r'[.!?。！？](?:\s+|$)|[\r\n]+', text):
+            if not line.strip():
+                continue
+            clause = news.SHELTER.split(line, maxsplit=1)[0]
+            clause = ZH_SHELTER.split(clause, maxsplit=1)[0]
+            has_latin_impact = bool(news.IMPACT.search(clause) or re.search(r'\b(?:banjir|inundation|flood(?:ed|ing|s)?)\b', clause, re.I))
+            has_zh_impact = bool(ZH_IMPACT.search(clause))
+            if not (has_latin_impact or has_zh_impact):
+                continue
+            if (news.OUT_OF_STATE.search(clause) or NEGATED_FLOOD.search(clause)
+                    or FORECAST.search(clause) or news.ADVISORY.search(clause)
+                    or ZH_OUT_OF_STATE.search(clause) or ZH_NEGATED.search(clause) or ZH_FORECAST.search(clause)):
+                continue
+            found, uncertain = resolve_places(clause, places)
+            review.update(uncertain)
+            precise = [place for place in found if not place.get('area') and place['precision'] == 'Named locality (approximate)']
+            selected = precise or (found if len(found) == 1 else [])
+            for place in selected:
+                matches[place['name']] = place
+            if len(found) > 1 and not selected:
+                review.update(place['name'] for place in found)
+
+    # Stage-2 semantic check for non-demo posts with candidate map pins/outlines.
+    if matches and not demo:
+        verifier = ai_verifier if ai_verifier is not None else verify_x_flood_post
+        ai_verdict = verifier(raw_text) if verifier else None
+        if ai_verdict is not None and not ai_verdict['is_active_flood'] and ai_verdict['confidence'] >= 75:
+            matches = {}
+        elif ai_verdict and ai_verdict.get('specific_locations'):
+            town_hint = next((p['name'] for p in matches.values() if p.get('area')), '')
+            existing_norms = {news.normalize(name) for name in matches}
+            for loc_name in ai_verdict['specific_locations']:
+                loc_norm = news.normalize(loc_name)
+                if not loc_norm or any(loc_norm in ex or ex in loc_norm for ex in existing_norms):
+                    continue
+                resolved_extra, _ = resolve_places(loc_name, places)
+                precise_extra = [p for p in resolved_extra if not p.get('area') and p.get('coordinates')]
+                if precise_extra:
+                    for p in precise_extra:
+                        matches[p['name']] = p
+                        existing_norms.add(news.normalize(p['name']))
+                    continue
+                coords = news.geocode_selangor_locality(loc_name, town_hint)
+                if coords:
+                    matches[loc_name] = {
+                        'name': loc_name,
+                        'coordinates': coords,
+                        'precision': 'Named locality (approximate)',
+                    }
+                    existing_norms.add(loc_norm)
+            if any(not p.get('area') and p.get('coordinates') for p in matches.values()):
+                matches = {name: p for name, p in matches.items() if not p.get('area') and p.get('coordinates')}
 
     if not matches:
         review.add('Check the reported location and whether the post describes an incident')

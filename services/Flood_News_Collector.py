@@ -2,17 +2,20 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import ssl
 import tempfile
 import threading
+import time
 import unicodedata
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -58,9 +61,46 @@ SHELTER = re.compile(
     r'evacuated to|relocated to|temporary relief cent(?:re|er)s?|shelters?)\b', re.I,
 )
 ADVISORY = re.compile(
-    r'\b(?:amaran|warning|waspada|risiko|risk|ramalan|forecast|mitigasi|mitigation|'
-    r'kesiapsiagaan|preparedness|simulasi|simulation|projek|project|berpotensi|potential)\b', re.I,
+    r'\b(?:ramalan|forecast|simulasi|simulation|berpotensi|potential|'
+    r'kesiapsiagaan|preparedness|siap\s+siaga|insurans\s+banjir|flood\s+insurance|'
+    r'dry\s+flood\s+detention\s+pond|will\s+build\s+a?\s*(?:dry\s+)?(?:detention|retention)\s+pond|'
+    r'rancang.{0,30}strategi|strategi\s+tangani\s+banjir|pelan\s+jangka\s+panjang|'
+    r'kerja\s+pembersihan\s+saliran|pembersihan\s+longkang|'
+    r'pasca\s+banjir|post[- ]flood|berjaya\s+noktahkan|sudah\s+surut|telah\s+surut|beransur\s+pulih|'
+    r'keadaan\s+masih\s+terkawal)\b',
+    re.I,
 )
+KLANG_VALLEY = re.compile(r'\b(?:lembah\s+klang|klang\s+valley)\b', re.I)
+SPECIFIC_LOCALITY_HINT = re.compile(
+    r'\b((?:Taman|Kampung|Kg\.?|Bandar|Pekan|Jalan|Jln\.?|Persiaran|Seksyen|Section|Desa|Pangsapuri|Flat|Kondominium)\s+'
+    r'[A-Za-z0-9][A-Za-z0-9/\-\'’]*(?:\s+[A-Za-z0-9][A-Za-z0-9/\-\'’]*){0,3})\b',
+    re.I,
+)
+LOCALITY_STOP_WORDS = {
+    'yang', 'di', 'dan', 'atau', 'untuk', 'bagi', 'ke', 'dari', 'pada', 'dengan', 'sekitar', 'berhampiran',
+    'in', 'at', 'to', 'for', 'of', 'and', 'or', 'near', 'with', 'from', 'after', 'before', 'reduce', 'prevent',
+    'banjir', 'kilat', 'flood', 'floods', 'flooding', 'selangor', 'malaysia', 'perumahan', 'rekreasi',
+}
+FLOOD_VERIFY_PROMPT = (
+    'You filter news articles for a live Selangor, Malaysia flood-incident map. '
+    'Err on the side of KEEPING genuine flood reports. '
+    'Return is_active_flood=true if the article reports an ACTUAL current or recent flood/flash-flood incident '
+    'in Selangor (water flooding roads/homes/vehicles, burst bund/overflowing pond causing flooding, stranded motorists, '
+    'active evacuations, emergency response to an ongoing flood, or urgent recurring flood damage affecting residents). '
+    'Return is_active_flood=false ONLY when there is NO active/recent flood incident being reported — specifically: '
+    '(1) purely future flood-mitigation projects (building new detention ponds, budgets, contractors, 2035 strategy plans); '
+    '(2) routine weather forecasts, standby readiness, drain cleaning, or flood insurance/opinion pieces with no current flood; '
+    '(3) articles announcing that flooding has completely ended/subsided/been resolved; '
+    '(4) floods occurring only outside Selangor (other Malaysian states or other countries). '
+    'Also extract up to 5 specific flooded neighbourhoods/tamans/kampungs/seksyens/roads in Selangor (NOT whole districts if specific places are named) '
+    'into "specific_locations" (array of strings, empty if none). '
+    'Return ONLY a single JSON object with keys: '
+    '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
+    '"specific_locations" (array of strings), and "reason" (one concise sentence under 120 characters).'
+)
+_GEOCODE_LOCK = threading.Lock()
+_GEOCODE_CACHE = {}
+_LAST_GEOCODE = 0.0
 HEADLINE_IMPACT = re.compile(
     r'^(?:banjir(?: kilat)?|flood(?:s|ing)?|flash floods?)\b.*?(?:[:,]|\b(?:melanda|hit|struck|di|in)\b)', re.I,
 )
@@ -77,6 +117,124 @@ SECTION_NUMBER = r'[a-z]?\s*\d{1,3}[a-z]?'
 SECTION_LIST = re.compile(rf'\b(?:seksyen|sections?)\s+({SECTION_NUMBER}(?:\s+(?:dan|and|serta)\s+{SECTION_NUMBER})*)\b')
 SECTION_NAME = re.compile(rf'^(?:seksyen|section)\s+({SECTION_NUMBER})\s+(.+)$')
 LEGAL_SECTION = re.compile(r'^\s+(?:(?:of|under)\s+(?:the\s+)?)?(?:act|akta|enakmen|ordinance|regulations?)\b')
+
+
+def geocode_selangor_locality(name, town_hint=''):
+    """Geocode a specific Selangor taman/kampung/road via Nominatim when missing from static gazetteer."""
+    clean_name = ' '.join(str(name or '').split()).strip('.,;:!?()[]')
+    clean_town = ' '.join(str(town_hint or '').split()).strip('.,;:!?()[]')
+    if not clean_name or len(clean_name) < 4:
+        return None
+    cache_key = f'{clean_name}|{clean_town}'.lower()
+    with _GEOCODE_LOCK:
+        if cache_key in _GEOCODE_CACHE:
+            return _GEOCODE_CACHE[cache_key]
+    queries = []
+    if clean_town and clean_town.lower() not in clean_name.lower():
+        queries.append(f'{clean_name}, {clean_town}, Selangor, Malaysia')
+        queries.append(f'{clean_name}, {clean_town}, Malaysia')
+    queries.append(f'{clean_name}, Selangor, Malaysia')
+    coords = None
+    global _LAST_GEOCODE
+    for q in queries:
+        with _GEOCODE_LOCK:
+            wait = 1.1 - (time.monotonic() - _LAST_GEOCODE)
+            if wait > 0:
+                time.sleep(wait)
+            _LAST_GEOCODE = time.monotonic()
+        url = 'https://nominatim.openstreetmap.org/search?' + urlencode({
+            'q': q, 'format': 'json', 'limit': 3, 'countrycodes': 'my',
+            'viewbox': '100.75,3.94,102.02,2.55', 'bounded': 1,
+        })
+        try:
+            req = Request(url, headers={'User-Agent': 'SelangorFloodNews/2.0 (locality-geocoder)'})
+            with urlopen(req, context=TLS, timeout=8) as response:
+                rows = json.loads(response.read(64 * 1024))
+            if isinstance(rows, list) and rows:
+                for row in rows:
+                    lon = float(row.get('lon'))
+                    lat = float(row.get('lat'))
+                    if 100.75 <= lon <= 102.02 and 2.55 <= lat <= 3.94:
+                        coords = [round(lon, 5), round(lat, 5)]
+                        break
+                if coords:
+                    break
+        except (OSError, HTTPError, ValueError, TypeError, KeyError):
+            continue
+    with _GEOCODE_LOCK:
+        _GEOCODE_CACHE[cache_key] = coords
+    return coords
+
+
+def extract_named_localities(text):
+    """Extract specific Taman/Kampung/Jalan/Seksyen phrases that may not exist in Flood_News_Places.json."""
+    found = []
+    seen = set()
+    for match in SPECIFIC_LOCALITY_HINT.finditer(text or ''):
+        tokens = match.group(1).strip().split()
+        kept = []
+        for idx, token in enumerate(tokens):
+            clean = token.strip('.,;:!?()[]"\'')
+            if not clean:
+                continue
+            if idx >= 1 and clean.lower() in LOCALITY_STOP_WORDS:
+                break
+            kept.append(clean)
+        if len(kept) < 2:
+            continue
+        label = ' '.join(kept)
+        key = normalize(label)
+        if key not in seen:
+            seen.add(key)
+            found.append(label)
+    return found[:5]
+
+
+def verify_flood_news_article(headline, paragraphs):
+    """Stage-2 semantic check via free Gemini Flash Lite to reject non-flood projects/plans & extract exact spots."""
+    api_key = (os.environ.get('GEMINI_API_KEY') or '').strip()
+    if not api_key:
+        return None
+    configured = (os.environ.get('SELANGOR_VISION_MODEL') or '').strip()
+    models = [configured] if configured else ['gemini-3.5-flash-lite', 'gemini-3.8-flash']
+    excerpt = '\n'.join([headline, *paragraphs[:3]])[:1200]
+    payload = {
+        'contents': [{'parts': [{'text': f'{FLOOD_VERIFY_PROMPT}\n\nArticle:\n{excerpt}'}]}],
+        'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.0},
+    }
+    encoded = json.dumps(payload).encode('utf-8')
+    for model in models:
+        if not model:
+            continue
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
+        req = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
+        try:
+            with urlopen(req, context=TLS, timeout=15) as response:
+                body = json.loads(response.read(128 * 1024))
+            parts = body.get('candidates', [{}])[0].get('content', {}).get('parts', [])
+            raw = '\n'.join(str(p.get('text') or '') for p in parts if isinstance(p, dict) and not p.get('thought')).strip()
+            if raw.startswith('```'):
+                raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.I).strip()
+            s, e = raw.find('{'), raw.rfind('}')
+            if s == -1 or e <= s:
+                continue
+            parsed = json.loads(raw[s:e + 1])
+            if not isinstance(parsed, dict) or not isinstance(parsed.get('is_active_flood'), bool):
+                continue
+            try:
+                conf = max(0, min(100, int(round(float(parsed.get('confidence', 75))))))
+            except (TypeError, ValueError):
+                conf = 75
+            locs = [str(x).strip()[:80] for x in (parsed.get('specific_locations') or []) if str(x).strip()][:5]
+            return {
+                'is_active_flood': parsed['is_active_flood'],
+                'confidence': conf,
+                'specific_locations': locs,
+                'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
+            }
+        except (OSError, HTTPError, ValueError, LookupError, TypeError):
+            continue
+    return None
 
 
 def now():
@@ -290,7 +448,8 @@ class Places:
         return {self.towns[hit[0]] for hit in self.locality_pattern.finditer(normalize(text))}
 
     def resolve(self, clause, report_town=None):
-        text = normalize(re.sub(r'(?<=\d),\s*(?=[A-Za-z]?\s*\d)', ' and ', clause))
+        cleaned_clause = KLANG_VALLEY.sub(' ', clause)
+        text = normalize(re.sub(r'(?<=\d),\s*(?=[A-Za-z]?\s*\d)', ' and ', cleaned_clause))
         named = list(self.pattern.finditer(text))
         locations = {}
         review = set()
@@ -333,9 +492,12 @@ class Places:
 
 
 def flood_clauses(headline, paragraphs):
+    # Skip articles whose headline is clearly a mitigation project, plan, standby advisory, or resolved notice.
+    if ADVISORY.search(headline):
+        return
     # Take only explicit incident wording, and cut each clause before an evacuation destination.
     head = SHELTER.split(headline, maxsplit=1)[0]
-    if (IMPACT.search(head) or HEADLINE_IMPACT.search(head)) and not ADVISORY.search(head):
+    if IMPACT.search(head) or HEADLINE_IMPACT.search(head):
         yield head, False
     for paragraph in paragraphs[:6]:
         for sentence in re.split(r'[.!?](?:\s+|$)', paragraph):
@@ -384,6 +546,49 @@ def classify(source, url, raw, places):
     if any(not p.get('area') and p['precision'] == 'Named locality (approximate)' for p in matches.values()):
         matches = {name: p for name, p in matches.items()
                    if p['precision'] == 'Named locality (approximate)' or name in explicitly_listed}
+
+    # Stage-2 semantic check & specific locality geocoding for candidate map pins/outlines.
+    if matches:
+        ai_verdict = verify_flood_news_article(headline, paragraphs)
+        if ai_verdict is not None and not ai_verdict['is_active_flood'] and ai_verdict['confidence'] >= 75:
+            matches = {}
+        else:
+            town_hint = report_town or next((p['name'] for p in matches.values() if p.get('area')), '')
+            ai_locations = (ai_verdict.get('specific_locations') if ai_verdict else None) or []
+            has_precise_pin = any(not p.get('area') and p.get('coordinates') for p in matches.values())
+            extra_names = list(ai_locations)
+            if not extra_names and not has_precise_pin:
+                extra_names = extract_named_localities(' '.join(c for c, _ in clauses))
+
+            existing_norms = {normalize(name) for name in matches}
+            for loc_name in extra_names:
+                loc_norm = normalize(loc_name)
+                if not loc_norm:
+                    continue
+                # Skip if already represented by an existing matched pin (e.g. "Seksyen 13, Shah Alam").
+                if any(loc_norm in ex or ex in loc_norm for ex in existing_norms):
+                    continue
+                resolved_extra, _ = places.resolve(loc_name, report_town)
+                precise_extra = [p for p in resolved_extra if not p.get('area') and p.get('coordinates')]
+                if precise_extra:
+                    for p in precise_extra:
+                        matches[p['name']] = p
+                        existing_norms.add(normalize(p['name']))
+                    continue
+                coords = geocode_selangor_locality(loc_name, town_hint)
+                if coords:
+                    matches[loc_name] = {
+                        'name': loc_name,
+                        'coordinates': coords,
+                        'precision': 'Named locality (approximate)',
+                        'reference': 'Geocoded from article location (OpenStreetMap Nominatim)',
+                    }
+                    existing_norms.add(loc_norm)
+
+            if any(not p.get('area') and p.get('coordinates') for p in matches.values()):
+                matches = {name: p for name, p in matches.items()
+                           if (not p.get('area') and p.get('coordinates')) or name in explicitly_listed}
+
     if not matches and not re.search(r'\bselangor\b', text, re.I) and not list(places.find(text)):
         return None
 
@@ -441,8 +646,14 @@ def map_features(reports, areas, as_of=None):
     for report in sorted(reports, key=lambda r: datetime.fromisoformat(r['published'])):
         if not recent(report['published'], as_of):
             continue
+        headline = report.get('headline') or ''
+        places = report.get('places') or []
+        if ADVISORY.search(headline):
+            continue
+        if KLANG_VALLEY.search(headline) and [p.get('name') for p in places] == ['Klang']:
+            continue
         published = datetime.fromisoformat(report['published'])
-        for place in report['places']:
+        for place in places:
             area = place.get('area')
             if area and published < outline_cutoff:
                 continue
@@ -515,7 +726,7 @@ class Collector:
             return self.data
 
     def check(self):
-        last = self.snapshot()
+        last = (self.store.news_state() if self.store else None) or self.snapshot()
         started = now()
         reports = {url: report for url, report in last['reports'].items() if recent(report['published'], started)}
         seen = {url: stamp for url, stamp in last['seen'].items() if recent(stamp, started)}

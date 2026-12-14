@@ -71,14 +71,18 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  // Ensure the Report Pothole UI loads even when the service worker serves a cached index.html.
-  const loadPotholeUi = () => {
-    if (document.getElementById('selangor-pothole-ui') || document.querySelector('script[src="/full/pothole-panel.js"]')) return;
-    const script = document.createElement('script');
-    script.src = '/full/pothole-panel.js';
-    script.defer = true;
-    (document.body || document.documentElement).appendChild(script);
+  // Ensure dynamic dashboard UI overlays load even when the service worker serves a cached index.html.
+  const loadExtraUi = () => {
+    const inject = (id, src) => {
+      if (document.getElementById(id) || document.querySelector(`script[src="${src}"]`)) return;
+      const script = document.createElement('script');
+      script.src = src;
+      script.defer = true;
+      (document.body || document.documentElement).appendChild(script);
+    };
+    inject('selangor-pothole-ui', '/full/pothole-panel.js');
+    inject('selangor-flood-outlook-bar', '/full/forecast-bar.js');
   };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadPotholeUi, { once: true });
-  else loadPotholeUi();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadExtraUi, { once: true });
+  else loadExtraUi();
 })();

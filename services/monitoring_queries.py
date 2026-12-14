@@ -370,11 +370,15 @@ def water_alerts_overview(store, min_level, now, district=None, limit=15):
     }
 
 
-VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast')
+VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast', 'floodForecast')
 
 
-def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None):
+def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None, horizon=3):
     district_token = district.replace(' ', '_') if district else 'ALL'
+    if mode == 'flood_forecast':
+        h = int(horizon) if str(horizon or '3') in ('0', '1', '3', '6') else 3
+        return {'mode': mode, 'horizon': h, 'district': district or 'ALL',
+                'map_action': f'[[viz:flood_forecast:{h}:{district_token}]]'}
     if mode == 'top_rain':
         p = 'today' if period == 'today' else 'hour'
         n = min(max(int(limit or 5), 1), 10)

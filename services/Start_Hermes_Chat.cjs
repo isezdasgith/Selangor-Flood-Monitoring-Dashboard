@@ -14,7 +14,7 @@ const toolNames = [
   'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
-  'pothole_reports',
+  'pothole_reports', 'flood_risk_forecast',
 ];
 
 async function records(endpoint, filters) {
@@ -121,18 +121,26 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/threshold-ranking', filters));
   server.registerTool('visualize_on_map', {
-    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
+    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "flood_forecast" (turn on the experimental 1-6h flood risk forecast layer), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast, floodForecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
     inputSchema: z.object({
-      mode: z.enum(['top_rain', 'water_alerts', 'focus', 'stations']),
+      mode: z.enum(['top_rain', 'water_alerts', 'flood_forecast', 'focus', 'stations']),
       district: district.optional(),
-      layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast'])).max(10).optional(),
+      layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast', 'floodForecast'])).max(11).optional(),
       period: z.enum(['hour', 'today']).optional(),
       threshold: z.enum(['alert', 'warning', 'danger']).optional(),
+      horizon: z.enum(['0', '1', '3', '6']).optional(),
       limit: z.number().int().min(1).max(10).optional(),
       metric: observationMetric,
       stations: z.array(z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i)).min(1).max(8).optional(),
     }),
   }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
+  server.registerTool('flood_risk_forecast', {
+    description: 'Compute the dashboard’s experimental short-term (Now, +1h, +3h, or +6h) flood risk nowcast across all Selangor, Kuala Lumpur, and Putrajaya districts (or one district) using JPS water-level rise rates, current alert margins, today’s rainfall, and Open-Meteo precipitation forecasts. Returns district risk tiers (Low, Elevated, High, Critical), rising gauges with estimated time to threshold, and a map_action token for a Visualize on map button. Always label results clearly as an experimental nowcast estimate separate from official JPS/METMalaysia warnings.',
+    inputSchema: z.object({
+      horizon: z.number().int().refine((v) => [0, 1, 3, 6].includes(v), { message: 'Choose horizon 0, 1, 3, or 6 hours.' }).default(3),
+      district: district.optional(),
+    }),
+  }, (filters) => records('/api/flood-forecast', filters));
   server.registerTool('pothole_reports', {
     description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
     inputSchema: z.object({
@@ -160,6 +168,14 @@ function saveProfile(configPath) {
   settings.gateway = { standalone: true, multiplex_profiles: false };
   settings.memory = { memory_enabled: false, user_profile_enabled: false };
   settings.agent = { max_turns: 6 };
+  const existingPlugins = settings.plugins && typeof settings.plugins === 'object' ? settings.plugins : {};
+  const disabledPlugins = Array.from(new Set([
+    ...(Array.isArray(existingPlugins.disabled) ? existingPlugins.disabled : []),
+    ...(Array.isArray(existingPlugins.enabled) ? existingPlugins.enabled : []),
+    ...(Array.isArray(settings._default_plugins_installed) ? settings._default_plugins_installed : []),
+    'google', 'hermes-mobile-app-connector', 'qqbot', 'weixin',
+  ]));
+  settings.plugins = { enabled: [], disabled: disabledPlugins };
   fs.writeFileSync(configPath, yaml.stringify(settings));
   return settings;
 }

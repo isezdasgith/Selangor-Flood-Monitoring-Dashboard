@@ -388,6 +388,29 @@ class MonitoringStore:
             ''', (since,)).fetchall()
             return [row['report'] for row in rows]
 
+    def recent_water_series(self, since, until):
+        with self.connect() as database:
+            return database.execute('''
+                SELECT UPPER(station_code) AS code, observed_at, payload->>'waterLevel' AS water_level
+                FROM selangor_monitoring.jps_records
+                WHERE feed IN ('water', 'territories-water')
+                  AND observed_at >= %s AND observed_at <= %s
+                  AND payload->>'waterLevel' IS NOT NULL
+                ORDER BY UPPER(station_code), observed_at ASC
+            ''', (since, until)).fetchall()
+
+    def water_station_coordinates(self):
+        with self.connect() as database:
+            rows = database.execute('''
+                SELECT DISTINCT ON (UPPER(station_code))
+                    UPPER(station_code) AS code, ST_X(geom) AS lon, ST_Y(geom) AS lat
+                FROM selangor_monitoring.jps_records
+                WHERE feed IN ('water', 'territories-water', 'alerts')
+                  AND geom IS NOT NULL AND station_code <> ''
+                ORDER BY UPPER(station_code), first_collected_at DESC NULLS LAST
+            ''').fetchall()
+            return {r['code']: [round(float(r['lon']), 5), round(float(r['lat']), 5)] for r in rows}
+
     def pothole_photo(self, report_id):
         with self.connect() as database:
             return database.execute('''

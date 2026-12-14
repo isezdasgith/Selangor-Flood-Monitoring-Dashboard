@@ -267,14 +267,16 @@ function monitoringOverlays(app) {
   const newsIds = feeds.map(([id]) => id);
   const socialIds = ["selangor-x-flood", "selangor-x-flood-areas"];
   const potholeIds = ["selangor-potholes"];
+  const floodForecastIds = ["selangor-flood-forecast-districts", "selangor-flood-forecast-stations"];
   const endpoint = RELAY;
   const hasNews = newsIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
   const hasSocial = socialIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
   const hasPotholes = potholeIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
+  const hasFloodForecast = floodForecastIds.every(id => (app.listLayers?.() ?? []).some(layer => layer.id === id));
   const controls = [];
   const stop = new AbortController();
 
-  function layerToggle(label, ids) {
+  function layerToggle(label, ids, onChange) {
     const layers = () => (app.listLayers?.() ?? []).filter(layer => ids.includes(layer.id));
     if (!layers().length || !app.setLayerVisibility) return;
     const button = element("button", {type: "button"}, label);
@@ -285,6 +287,7 @@ function monitoringOverlays(app) {
       const show = !visible();
       for (const layer of layers()) app.setLayerVisibility(layer.id, show);
       sync();
+      onChange?.(show);
     });
     controls.push({button, sync});
   }
@@ -293,6 +296,11 @@ function monitoringOverlays(app) {
   if (hasNews) layerToggle("Flood news", newsIds);
   if (hasSocial) layerToggle("Social Media News", socialIds);
   if (hasPotholes) layerToggle("Potholes", potholeIds);
+  if (hasFloodForecast) {
+    layerToggle("Flood forecast", floodForecastIds, (show) => {
+      window.dispatchEvent(new CustomEvent("selangor:flood-forecast-toggle", {detail: {visible: show}}));
+    });
+  }
   const map = controls.length ? app.getMap?.() ?? app.getMapboxMap?.() : undefined;
   const syncToggles = () => controls.forEach(({sync}) => sync());
 
@@ -993,7 +1001,9 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
       setLayerToggleByName("Flood news", wanted.has("news"));
       setLayerToggleByName("Social Media News", wanted.has("social"));
       setLayerToggleByName("Potholes", wanted.has("potholes"));
+      setLayerToggleByName("Flood forecast", wanted.has("floodForecast"));
       setLayerToggleByName("Cameras", wanted.has("cameras"));
+      if (wanted.has("floodForecast")) void window.__selangorDashboardViz?.setFloodForecast?.(true, 3);
       if (forecastToggle) {
         const box = forecastToggle.querySelector("input[type='checkbox']");
         if (box && box.checked !== wanted.has("forecast")) {
@@ -1007,6 +1017,19 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
       return {
         highlighted: polyFeatures.length > 0,
         message: `Updated dashboard view${targetDistrict ? " for " + targetDistrict : ""}.`,
+      };
+    }
+
+    if (spec.type === "flood_forecast") {
+      const horizon = [0, 1, 3, 6].includes(Number(spec.horizon)) ? Number(spec.horizon) : 3;
+      void window.__selangorDashboardViz?.setFloodForecast?.(true, horizon);
+      const polyFeatures = districtBoundaryFeatures(targetDistrict, "#f97316");
+      renderVizOverlay({type: "FeatureCollection", features: polyFeatures}, []);
+      if (polyFeatures.length) fitVizFeatures(polyFeatures);
+      const hText = horizon === 0 ? "Now" : `+${horizon}h`;
+      return {
+        highlighted: polyFeatures.length > 0,
+        message: `Showing experimental Flood Risk Forecast (${hText})${targetDistrict ? " for " + targetDistrict : " across Selangor"}.`,
       };
     }
     return {highlighted: false, message: "Unsupported map visualization mode."};
@@ -1053,11 +1076,59 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
           }
         } catch {}
       }
+      let activeForecastHorizon = 3;
+      const forecastLayerIds = ["selangor-flood-forecast-districts", "selangor-flood-forecast-stations"];
+      const isFloodForecastVisible = () => (app.listLayers?.() ?? [])
+        .some(layer => forecastLayerIds.includes(layer.id) && layer.visible !== false);
+      const emitForecastState = (visible = isFloodForecastVisible()) => {
+        window.dispatchEvent(new CustomEvent("selangor:flood-forecast-state", {
+          detail: {visible, horizon: activeForecastHorizon},
+        }));
+      };
+      async function setFloodForecast(enabled, horizon = activeForecastHorizon) {
+        const h = [0, 1, 3, 6].includes(Number(horizon)) ? Number(horizon) : 3;
+        activeForecastHorizon = h;
+        setLayerToggleByName("Flood forecast", Boolean(enabled));
+        for (const id of forecastLayerIds) app.setLayerVisibility?.(id, Boolean(enabled));
+        emitForecastState(Boolean(enabled));
+        if (!enabled) return;
+        const req = app.nativeFetch ?? globalThis.fetch;
+        const [dRes, sRes] = await Promise.all([
+          req(`${RELAY}/flood-forecast-districts.geojson?horizon=${h}`, {cache: "no-store"}),
+          req(`${RELAY}/flood-forecast-stations.geojson?horizon=${h}`, {cache: "no-store"}),
+        ]);
+        if (dRes.ok) {
+          const dfc = await dRes.json();
+          if (dfc?.type === "FeatureCollection") app.updateGeoJsonLayer?.("selangor-flood-forecast-districts", dfc);
+        }
+        if (sRes.ok) {
+          const sfc = await sRes.json();
+          if (sfc?.type === "FeatureCollection") app.updateGeoJsonLayer?.("selangor-flood-forecast-stations", sfc);
+        }
+        emitForecastState(true);
+      }
+      const onForecastToggle = (ev) => {
+        const show = Boolean(ev?.detail?.visible);
+        if (show) void setFloodForecast(true, activeForecastHorizon);
+        else emitForecastState(false);
+      };
+      window.addEventListener("selangor:flood-forecast-toggle", onForecastToggle);
+      const forecastRefreshTimer = setInterval(() => {
+        if (!closed && !document.hidden && isFloodForecastVisible()) {
+          void setFloodForecast(true, activeForecastHorizon);
+        }
+      }, 120_000);
       window.__selangorDashboardViz = {
         apply: applyVizSpec,
         clear: clearVizOverlay,
         pickPoint: pickPointOnMap,
         refreshPotholes: refreshPotholesLayer,
+        setFloodForecast,
+        getFloodForecastState: () => ({visible: isFloodForecastVisible(), horizon: activeForecastHorizon}),
+        _stopForecast: () => {
+          window.removeEventListener("selangor:flood-forecast-toggle", onForecastToggle);
+          clearInterval(forecastRefreshTimer);
+        },
       };
       updateLayers();
       if (!app.nativeFetch && !webEnabled) {

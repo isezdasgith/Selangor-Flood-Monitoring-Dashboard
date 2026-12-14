@@ -11,6 +11,7 @@
     "\"jalan berlubang\"",
     "\"lubang besar\"",
     "\"jalan rosak\"",
+    "\"jalan pecah\"",
     "pothole",
     "potholes"
   ],
@@ -32,14 +33,14 @@
         "@MBPJ",
         "@MBSJ_Official",
         "@MPKj_Official",
-        "\"Federal Highway\"",
+        "@MPSelayang",
+        "\"Lebuhraya Persekutuan\"",
         "KESAS",
         "NKVE",
-        "LDP",
         "\"Shah Alam\"",
+        "\"Petaling Jaya\"",
+        "\"Subang Jaya\"",
         "Klang",
-        "Petaling",
-        "Subang",
         "Puchong",
         "Kajang"
       ]
@@ -55,7 +56,6 @@
         "Bangi",
         "Semenyih",
         "Banting",
-        "Sepang",
         "Dengkil",
         "Cyberjaya",
         "\"Kuala Selangor\"",
@@ -65,7 +65,8 @@
         "\"Hulu Langat\"",
         "\"Sungai Buloh\"",
         "Kapar",
-        "Meru"
+        "\"Setia Alam\"",
+        "\"Sepang Malaysia\""
       ]
     },
     {

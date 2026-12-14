@@ -39,10 +39,20 @@ HERMES_PANEL = Path(__file__).with_name('hermes_panel.html')
 HERMES_SCRIPT = Path(__file__).with_name('hermes_panel.js')
 POTHOLE_PANEL = Path(__file__).with_name('pothole_panel.html')
 POTHOLE_SCRIPT = Path(__file__).with_name('pothole_panel.js')
+FORECAST_BAR_SCRIPT = Path(__file__).with_name('forecast_bar.js')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
+FORECAST_MAP = {
+    '/map/flood-forecast-districts.geojson': 'districts',
+    '/map/flood-forecast-stations.geojson': 'stations',
+}
+LOCAL_FORECAST_MAP = {
+    '/flood-forecast-districts.geojson': 'districts',
+    '/flood-forecast-stations.geojson': 'stations',
+}
 DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
                          '/api/flood-reports/place', '/api/station-map-action',
-                         '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking', '/api/map-visualize'}
+                         '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking',
+                         '/api/map-visualize', '/api/flood-forecast'}
 LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
                                              '/api/flood-reports', '/api/x-flood-reports', '/api/pothole-reports'}
 DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
@@ -105,11 +115,12 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
         self.pothole_collector = pothole_collector
+        self.flood_forecaster = flood_forecaster
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -184,7 +195,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.server.public_base:
             path = urlsplit(self.path).path
             allowed = (self.headers.get('Origin') in jps.ORIGINS
-                       and (path in MAP_PATHS or path in NEWS_MAP or path in SOCIAL_MAP
+                       and (path in MAP_PATHS or path in NEWS_MAP or path in SOCIAL_MAP or path in FORECAST_MAP
                             or path == '/map/potholes.geojson' or path == '/project.geolibre.json'))
         else:
             allowed = self.is_local()
@@ -268,6 +279,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
             return
         self.json(self.server.pothole_collector.geojson(public_origin=public_origin), geo=True)
+
+    def flood_forecast_map(self, kind, query=''):
+        if self.server.flood_forecaster is None:
+            self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
+            return
+        args = parse_qs(query, max_num_fields=4)
+        horizon = args.get('horizon', ['3'])[0]
+        if kind == 'districts':
+            self.json(self.server.flood_forecaster.districts_geojson(horizon), geo=True)
+        else:
+            self.json(self.server.flood_forecaster.stations_geojson(horizon), geo=True)
 
     def send_pothole_photo(self, report_id):
         report_id = report_id.split('.', 1)[0]
@@ -355,7 +377,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
-    def full_get(self, path):
+    def full_get(self, path, query=''):
         if path in ('/full', '/full/'):
             if not (self.server.web_dist / 'index.html').is_file():
                 self.send(503, 'Build GeoLibre Web before opening this dashboard.')
@@ -380,6 +402,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(LOCAL_NEWS_MAP[resource])
         elif resource in LOCAL_SOCIAL_MAP:
             self.social_map(LOCAL_SOCIAL_MAP[resource])
+        elif resource in LOCAL_FORECAST_MAP:
+            self.flood_forecast_map(LOCAL_FORECAST_MAP[resource], query)
         elif resource == '/potholes.geojson':
             self.pothole_map(public_origin=self.full_web_origin())
         elif resource.startswith('/pothole-photo/'):
@@ -395,6 +419,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, HERMES_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/pothole-panel.js' and POTHOLE_SCRIPT.is_file():
             self.send(200, POTHOLE_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/forecast-bar.js' and FORECAST_BAR_SCRIPT.is_file():
+            self.send(200, FORECAST_BAR_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/geolibre-runtime-config.js':
             # GeoLibre deliberately excludes runtime config from the PWA precache.
             config = self.server.web_dist / 'geolibre-runtime-config.js'
@@ -408,7 +434,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == '/':
             self.send(200, self.server.dashboard_html, 'text/html; charset=utf-8')
         elif path == '/full' or path.startswith('/full/'):
-            self.full_get(path)
+            self.full_get(path, query)
         elif path == '/project.geolibre.json':
             params = parse_qs(query, max_num_fields=8)
             focus = params.get('focus', [''])[0].split(',', 1)
@@ -421,6 +447,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(NEWS_MAP[path])
         elif path in SOCIAL_MAP:
             self.social_map(SOCIAL_MAP[path])
+        elif path in FORECAST_MAP:
+            self.flood_forecast_map(FORECAST_MAP[path], query)
         elif path == '/map/potholes.geojson':
             self.pothole_map(public_origin=self.full_web_origin())
         elif path.startswith('/map/pothole-photo/'):
@@ -446,6 +474,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.news_map(LOCAL_NEWS_MAP[path])
         elif path in LOCAL_SOCIAL_MAP:
             self.social_map(LOCAL_SOCIAL_MAP[path])
+        elif path in LOCAL_FORECAST_MAP:
+            self.flood_forecast_map(LOCAL_FORECAST_MAP[path], query)
         elif path == '/potholes.geojson':
             self.pothole_map(public_origin=f'http://127.0.0.1:{PUBLIC_PORT}')
         elif path == '/api/jps-stations':
@@ -585,6 +615,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             end = utc_now().astimezone(MYT)
             start = end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
             self.json(threshold_exceedance_summary(store, min_level, start, end, limit=limit, district=district))
+        elif path == '/api/flood-forecast':
+            if self.server.flood_forecaster is None:
+                raise ValueError('Flood risk forecast service is unavailable.')
+            horizon = args.get('horizon', ['3'])[0].strip()
+            raw_district = args.get('district', [''])[0].strip()
+            district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district and raw_district.upper() != 'ALL' else None
+            if district is not None and district not in DISTRICTS:
+                raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
+            self.json(self.server.flood_forecaster.api_summary(horizon=horizon, district=district))
         elif path == '/api/map-visualize':
             mode = args.get('mode', [''])[0].strip().lower()
             raw_district = args.get('district', [''])[0].strip()
@@ -601,9 +640,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             min_level = args.get('threshold', ['alert'])[0].strip().lower()
             limit = int(args.get('limit', ['5'])[0])
             metric = args.get('metric', ['rain'])[0].strip().lower()
+            horizon = args.get('horizon', ['3'])[0].strip()
             self.json(map_visualize_action(
                 mode, district=district, layers=layers, period=period, min_level=min_level,
-                limit=limit, metric=metric, stations=stations,
+                limit=limit, metric=metric, stations=stations, horizon=horizon,
             ))
         else:
             metric = args.get('metric', [None])[0]

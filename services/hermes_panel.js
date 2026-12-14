@@ -201,6 +201,17 @@
         label: `Visualize on map · ${codes.length} station${codes.length === 1 ? '' : 's'}`,
       };
     }
+    const forecast = /^\[\[viz:flood_forecast:(0|1|3|6)(?::([A-Z_]{2,40}))?\]\]$/i.exec(token);
+    if (forecast) {
+      const horizon = Number(forecast[1]);
+      const district = (forecast[2] || 'ALL').replace(/_/g, ' ').toUpperCase();
+      const hLabel = horizon === 0 ? 'Now' : `+${horizon}h`;
+      const areaLabel = district === 'ALL' ? '' : ` · ${district.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase())}`;
+      return {
+        spec: { type: 'flood_forecast', horizon, district },
+        label: `Visualize on map · Flood forecast (${hLabel}${areaLabel})`,
+      };
+    }
     return null;
   }
 

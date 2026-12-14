@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 
@@ -36,6 +37,10 @@ INSTRUCTIONS = (
     'Use pothole_reports when visitors ask about potholes or road damage across Selangor (optionally filtered by district, '
     'road/place, severity, or source). Clearly distinguish AI-verified community photo uploads from unverified X social posts, '
     'and use visualize_on_map with layers including "potholes" when asked to show potholes on the map. '
+    'Use flood_risk_forecast when visitors ask about short-term flood risk, flood forecasts, rising rivers, or which areas '
+    'might flood in the next 1 to 6 hours (horizon 0, 1, 3, or 6). Always label its output clearly as an experimental nowcast '
+    'estimate combining JPS trends and Open-Meteo rain (not an official JPS/METMalaysia warning), and copy its map_action '
+    'verbatim onto its own line so the visitor can click Visualize on map. '
     'Report future-dated readings separately from current '
     'readings. Flag rainfall_totals_conflict as a source discrepancy and preserve both reported values. '
     'Use the JPS threshold order of normal, alert, warning and danger. Identify when a crossing is bracketed '
@@ -123,11 +128,13 @@ class HermesChat:
             if not re.fullmatch(r'[a-f0-9]{64}', key):
                 raise ValueError('Invalid dashboard gateway key.')
             toolsets = self.gateway_request('/v1/toolsets', key, timeout=5)['data']
-            if not isinstance(toolsets, list) or not toolsets or any(
-                tool['enabled'] and tool['name'] not in (MCP_SERVER, f'mcp-{MCP_SERVER}')
-                for tool in toolsets
-            ):
-                raise ValueError('The selected gateway has other toolsets enabled.')
+            unexpected = [
+                tool['name'] for tool in toolsets
+                if isinstance(tool, dict) and tool.get('enabled')
+                and tool.get('name') not in (MCP_SERVER, f'mcp-{MCP_SERVER}')
+            ] if isinstance(toolsets, list) else None
+            if not isinstance(toolsets, list) or not toolsets or unexpected:
+                raise ValueError(f'The selected gateway has other toolsets enabled: {unexpected}')
             result = self.gateway_request('/v1/chat/completions', key, timeout=75, payload={
                 'model': 'hermes-agent', 'messages': conversation, 'stream': False,
             })
@@ -136,6 +143,7 @@ class HermesChat:
                 raise ValueError('Empty Hermes reply.')
             return reply.strip()[:MAX_REPLY_CHARS]
         except (OSError, HTTPException, ValueError, LookupError, TypeError) as error:
+            print(f'Ask Hermes error: {error}', file=sys.stderr, flush=True)
             raise ChatError(503, 'Hermes is unavailable. The dashboard host can check the Hermes gateway.') from error
 
     @staticmethod

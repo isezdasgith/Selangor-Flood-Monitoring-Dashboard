@@ -47,16 +47,101 @@ POTHOLE_IMPACT = re.compile(
     re.I,
 )
 ZH_POTHOLE_IMPACT = re.compile(r'(?:路洞|马路破洞|道路坑洞|路坑|路面破损|大坑|马路破)')
-FIXED_NOTE = re.compile(r'\b(?:telah diturap|sudah diturap|telah dibaiki|sudah dibaiki|patched|repaired|fixed|already fixed)\b', re.I)
-ZH_FIXED_NOTE = re.compile(r'(?:已修补|已修复|已经铺好|已重铺)')
+FIXED_NOTE = re.compile(
+    r'\b(?:telah diturap|sudah diturap|telah dibaiki|sudah dibaiki|sudah ditampal|telah ditampal|'
+    r'patched|repaired|fixed|already fixed|thank(?:s| you).{0,30}(?:fix|patch|repair)|'
+    r'terima kasih.{0,35}(?:baiki|turap|tampal|tindakan))\b',
+    re.I,
+)
+ZH_FIXED_NOTE = re.compile(r'(?:已修补|已修复|已经铺好|已重铺|感谢.*修补)')
+PROMO_OR_SPAM = re.compile(
+    r'\b(?:promo|promosi|diskaun|discount|whatsapp\s+kami|dm\s+for\s+price|kedai\s+tayar|'
+    r'alignment\s+balancing|buy\s+now|shopee|lazada|tiktok\s+shop|for\s+sale)\b',
+    re.I,
+)
+GENERIC_NUMBERED_ROAD = re.compile(
+    r'^(?:jalan|jln\.?|lorong|lrg\.?|persiaran)\s+\d+[a-z]?(?:/\d+[a-z]?)?$',
+    re.I,
+)
+NON_SELANGOR_NOISE = re.compile(
+    r'(?:\$[0-9]|£[0-9]|€[0-9]|\b(?:'
+    r'f1|formula\s*1|motogp|grand\s*prix|sepang\s+circuit|paddock|qualifying|sprint\s+race|'
+    r'indonesia|jakarta|bandung|surabaya|bekasi|tangerang|depok|bogor|semarang|medan|jogja|yogyakarta|'
+    r'pemkot|pemprov|pemkab|gubernur|bupati|walikota|dprd|dpr\s+ri|idr|rp\.?\s*[0-9]|singapore|sg\b|'
+    r'newsom|sacramento|california|texas|florida|michigan|ohio|ontario|pennsylvania|illinois|new\s+york|'
+    r'congress|senate|governor|fhwa|usdot|usd|us\$|tories|labour|council\s+tax|parliament|'
+    r'federal\s+highway\s+(?:money|funding|funds?|bill|act|budget|grants?|administration|trust|program|tax)|'
+    r'kenya|nairobi|meru\s+county|lagos|nigeria|india|mumbai|bengaluru|bangalore|delhi|hyderabad|'
+    r'london|manchester|birmingham|glasgow|england|scotland|wales|australia|sydney|melbourne|canada|toronto'
+    r')\b)',
+    re.I,
+)
+SELANGOR_ANCHOR_HANDLES = re.compile(
+    r'@(?:jkrselangor|mbsa_official|mbpj|mbsj_official|mpkj_official|mpselayang|mpklang|mbdk|plustrafik|llmtrafik)\b',
+    re.I,
+)
+SELANGOR_HIGHWAY_ANCHOR = re.compile(
+    r'\b(?:Lebuhraya\s+Persekutuan|Lebuhraya\s+Kajang\s+SILK|KESAS|NKVE|SKVE|SUKE|LATAR|'
+    r'(?:DASH|ELITE|SILK|LDP|Guthrie)\s+(?:Highway|Expressway|Lebuhraya)|'
+    r'Lebuhraya\s+(?:DASH|ELITE|SILK|LDP|Guthrie))\b',
+    re.I,
+)
+MALAYSIA_CONTEXT = re.compile(
+    r'\b(?:selangor|malaysia|kl|kuala\s+lumpur|putrajaya|shah\s+alam|petaling|pj|subang|puchong|kajang|'
+    r'gombak|selayang|rawang|ampang|bangi|semenyih|banting|dengkil|cyberjaya|kapar|setia\s+alam|damansara|'
+    r'sungai\s+buloh|sg\.?\s+buloh|kepong|cheras|seri\s+kembangan|kuala\s+selangor|hulu\s+selangor|'
+    r'sabak\s+bernam|kuala\s+langat|hulu\s+langat|kesas|nkve|skve|suke|latar|'
+    r'lebuhraya|jalan|jln|persiaran|lorong|taman|kampung|kg\.?|simpang|bulatan|'
+    r'jkr|jkrselangor|mbsa|mbpj|mbsj|mpkj|mpselayang|mpklang|mbdk|dbkl|llm|plus|'
+    r'berlubang|rosak|lubang|tayar|kereta|moto|motosikal|penunggang|pengguna|mohon|tindakan|baiki|turap|hujan|banjir)\b',
+    re.I,
+)
+AMBIGUOUS_PLACES = {'sepang', 'klang', 'meru', 'subang', 'federal highway', 'ldp'}
+GENERIC_ROAD_SECOND_WORDS = {
+    'berlubang', 'rosak', 'pecah', 'raya', 'utama', 'besar', 'kecil', 'teruk', 'bahaya', 'membahayakan',
+    'gelap', 'licin', 'sibuk', 'sempit', 'penuh', 'macam', 'mcm', 'ini', 'ni', 'tu', 'itu', 'di', 'kat',
+    'dekat', 'ke', 'yang', 'yg', 'pun', 'ada', 'sudah', 'dah', 'telah', 'belum', 'baru', 'lama', 'kampung',
+    'taman', 'dalam', 'luar', 'sini', 'situ', 'sana', 'bandar', 'persekutuan', 'negeri', 'bandaran',
+}
 
 ROAD_PATTERN = re.compile(
     r'\b((?:Jalan|Jln\.?|Persiaran|Lebuhraya|Lebuh|Lorong|Lrg\.?)\s+[A-Za-z0-9/\-\'’]+(?:\s+[A-Za-z0-9/\-\'’]+){0,3}'
-    r'|Federal Highway|Lebuhraya Persekutuan|KESAS|NKVE|LDP|ELITE|SKVE|DASH|SUKE|SILK|LATAR|Guthrie)\b',
+    r'|Federal Highway|Lebuhraya Persekutuan|KESAS|NKVE|SKVE|SUKE|LATAR'
+    r'|(?:DASH|ELITE|SILK|LDP|Guthrie)\s+(?:Highway|Expressway))\b',
     re.I,
 )
+TEXT_VERIFY_PROMPT = (
+    'You filter social media posts for a Selangor, Malaysia road-pothole monitoring map. '
+    'Return is_valid=true ONLY if ALL of these hold: '
+    '(1) the post reports an actual current physical pothole, crater, or broken road surface (NOT politics, funding/budget debates, '
+    'jokes, metaphors, idioms, ads/tyre-shop promos, or motorsports like F1/MotoGP); '
+    '(2) the road hazard is located in Selangor, Kuala Lumpur, or Putrajaya, Malaysia (NOT another country like US/UK/India/Kenya/Indonesia/Singapore and NOT another Malaysian state); '
+    '(3) the post names a specific actionable road, highway, neighbourhood, taman, seksyen, kampung, or junction (NOT a vague complaint about an entire city or state); '
+    '(4) it is NOT saying the pothole has already been repaired or thanking councils for fixing it. '
+    'Return ONLY a single JSON object with keys: '
+    '"is_valid" (boolean), "confidence" (integer 0 to 100), '
+    '"road_name" (clean specific road/highway/spot name or ""), '
+    '"locality" (specific Selangor taman/town/area or ""), and '
+    '"reason" (one concise English summary under 120 characters).'
+)
+SPECIFIC_SPOT_PATTERN = re.compile(
+    r'\b(?:Seksyen\s+[0-9U][0-9A-Za-z/]*|Section\s+[0-9]+|SS\s?[0-9]{1,2}(?:/[0-9A-Za-z]+)?|'
+    r'USJ\s?[0-9]{1,2}(?:/[0-9A-Za-z]+)?|PJU\s?[0-9]{1,2}|PJS\s?[0-9]{1,2}|'
+    r'Taman\s+[A-Za-z][A-Za-z0-9\-\'’]+|Bandar\s+[A-Za-z][A-Za-z0-9\-\'’]+|'
+    r'(?:Kampung|Kg\.?)\s+[A-Za-z][A-Za-z0-9\-\'’]+|'
+    r'(?:Simpang|Bulatan|Tol|Plaza\s+Tol|Lampu\s+Isyarat|Exit|KM\s*[0-9]+))\b',
+    re.I,
+)
+BROAD_TOWNS = {
+    'selangor', 'shah alam', 'klang', 'petaling', 'petaling jaya', 'subang', 'subang jaya',
+    'puchong', 'kajang', 'gombak', 'selayang', 'rawang', 'ampang', 'bangi', 'semenyih',
+    'banting', 'sepang', 'dengkil', 'cyberjaya', 'kuala selangor', 'hulu selangor',
+    'sabak bernam', 'kuala langat', 'hulu langat', 'sungai buloh', 'kapar', 'meru',
+    'kuala lumpur', 'putrajaya',
+}
 ROAD_STOP_WORDS = {'di', 'dekat', 'berdekatan', 'menghala', 'ke', 'arah', 'yang', 'dan', 'atau', 'ada', 'ni', 'ini',
-                   'near', 'at', 'towards', 'heading', 'has', 'is', 'with', 'very', 'big', 'dangerous', 'please'}
+                   'near', 'at', 'towards', 'heading', 'has', 'is', 'with', 'very', 'big', 'dangerous', 'please',
+                   'fasa', 'phase', 'sebelum', 'selepas', 'berlubang', 'rosak', 'pecah'}
 
 DISTRICT_CENTERS = {
     'KLANG': (101.4433, 3.0367),
@@ -112,7 +197,8 @@ def read_config(path=QUERIES_PATH):
         terms = group['terms']
         language = group.get('language', 'en_ms')
         hazard = zh_terms if language == 'zh' else en_ms_terms
-        query = f'({hazard}) ({" OR ".join(terms)}) -is:retweet'
+        noise_excludes = '' if language == 'zh' else ' -F1 -MotoGP -Newsom -Kenya'
+        query = f'({hazard}) ({" OR ".join(terms)}){noise_excludes} -is:retweet'
         if len(query) > QUERY_LIMIT:
             raise ValueError(f'Pothole X query "{group["name"]}" is {len(query)} chars (limit {QUERY_LIMIT}).')
         queries.append(query)
@@ -134,17 +220,37 @@ def detect_photo_mime(raw):
 
 
 def extract_road_name(text):
-    match = ROAD_PATTERN.search(text or '')
-    if not match:
-        return ''
-    tokens = match.group(1).strip().split()
-    kept = []
-    for index, token in enumerate(tokens):
-        clean = token.strip('.,;:!?()[]')
-        if index >= 2 and clean.lower() in ROAD_STOP_WORDS:
-            break
-        kept.append(clean)
-    return ' '.join(kept)[:80]
+    raw_text = text or ''
+    pos = 0
+    while True:
+        match = ROAD_PATTERN.search(raw_text, pos)
+        if not match:
+            return ''
+        candidate = match.group(1).strip()
+        lower = candidate.lower()
+        tokens = candidate.split()
+        next_pos = match.start() + len(tokens[0])
+        if lower == 'federal highway':
+            after = raw_text[match.end():match.end() + 40]
+            if re.match(r'\s+(?:money|funding|funds?|bill|act|budget|grants?|administration|trust|program|tax)\b', after, re.I):
+                pos = match.end()
+                continue
+        if len(tokens) >= 2 and tokens[0].lower().rstrip('.') in {'jalan', 'jln', 'lebuhraya', 'lebuh', 'lorong', 'lrg'}:
+            second = tokens[1].strip('.,;:!?()[]').lower()
+            if lower != 'lebuhraya persekutuan' and second in GENERIC_ROAD_SECOND_WORDS:
+                pos = next_pos
+                continue
+        kept = []
+        for index, token in enumerate(tokens):
+            clean = token.strip('.,;:!?()[]')
+            if not clean:
+                continue
+            if index >= 2 and clean.lower() in ROAD_STOP_WORDS:
+                break
+            kept.append(clean)
+        if kept:
+            return ' '.join(kept)[:80]
+        pos = next_pos
 
 
 def infer_district(lon, lat):
@@ -338,6 +444,64 @@ def verify_pothole_image(raw_bytes, mime):
     return None
 
 
+def _parse_text_verify_json(text):
+    raw = str(text or '').strip()
+    if raw.startswith('```'):
+        raw = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw, flags=re.I).strip()
+    start, end = raw.find('{'), raw.rfind('}')
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw[start:end + 1])
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get('is_valid'), bool):
+        return None
+    try:
+        confidence = max(0, min(100, int(round(float(parsed.get('confidence', 75))))))
+    except (TypeError, ValueError):
+        confidence = 75
+    return {
+        'is_valid': parsed['is_valid'],
+        'confidence': confidence,
+        'road_name': ' '.join(str(parsed.get('road_name') or '').split())[:80],
+        'locality': ' '.join(str(parsed.get('locality') or '').split())[:80],
+        'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
+    }
+
+
+def verify_x_pothole_post(raw_text):
+    """Stage-2 semantic filter for X pothole candidates using free Gemini Flash Lite when configured."""
+    api_key = (os.environ.get('GEMINI_API_KEY') or '').strip()
+    if not api_key:
+        return None
+    configured = (os.environ.get('SELANGOR_VISION_MODEL') or '').strip()
+    models = [configured] if configured else ['gemini-3.5-flash-lite', 'gemini-3.8-flash']
+    payload = {
+        'contents': [{'parts': [
+            {'text': f'{TEXT_VERIFY_PROMPT}\n\nPost:\n{raw_text[:600]}'},
+        ]}],
+        'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.0},
+    }
+    encoded = json.dumps(payload).encode('utf-8')
+    for model in models:
+        if not model:
+            continue
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
+        request = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
+        try:
+            with urlopen(request, context=TLS, timeout=15) as response:
+                body = json.loads(response.read(128 * 1024))
+            parts = body.get('candidates', [{}])[0].get('content', {}).get('parts', [])
+            text = '\n'.join(str(p.get('text') or '') for p in parts if isinstance(p, dict) and not p.get('thought'))
+            parsed = _parse_text_verify_json(text)
+            if parsed is not None:
+                return parsed
+        except (OSError, HTTPError, ValueError, LookupError, TypeError):
+            continue
+    return None
+
+
 def build_demo_potholes(clock=x_flood.now):
     stamp = clock()
     return [
@@ -458,7 +622,7 @@ def map_features(reports, *, public_origin='', as_of=None):
 class PotholeCollector:
     """Budgeted X pothole scraper + live community photo report handler."""
 
-    def __init__(self, store, places, *, token=None, demo=False, config_path=QUERIES_PATH, search=None, verifier=None, clock=x_flood.now):
+    def __init__(self, store, places, *, token=None, demo=False, config_path=QUERIES_PATH, search=None, verifier=None, text_verifier=None, clock=x_flood.now):
         self.store = store
         self.places = places
         self.config = read_config(config_path)
@@ -466,6 +630,7 @@ class PotholeCollector:
         self.demo = bool(demo)
         self.search = search or (lambda params: x_flood.search_x(self.token, params))
         self.verifier = verifier or verify_pothole_image
+        self.text_verifier = text_verifier if text_verifier is not None else (None if self.demo else verify_x_pothole_post)
         self.clock = clock
         self.lock = threading.Lock()
         self.upload_times = deque()
@@ -534,36 +699,79 @@ class PotholeCollector:
             self.geocode_cache = {k: self.geocode_cache[k] for k in keys}
         self.store.save_feed_json('road_geocode_cache', self.geocode_cache, utc_now())
 
-    def geocode_road(self, road_name, locality=''):
-        query_key = f'{road_name}|{locality}'.strip().lower()
-        if not road_name:
+    @staticmethod
+    def _pick_best_geocode(rows, anchor_coords=None, max_km=18.0):
+        candidates = []
+        for row in rows:
+            lon, lat = point(row.get('lon'), row.get('lat'))
+            if lon is None or lat is None:
+                continue
+            dist_km = 0.0
+            if anchor_coords is not None:
+                dlat = (lat - anchor_coords[1]) * 111.0
+                dlon = (lon - anchor_coords[0]) * 111.0 * 0.998
+                dist_km = (dlat * dlat + dlon * dlon) ** 0.5
+                if dist_km > max_km:
+                    continue
+            is_highway = 0 if row.get('class') == 'highway' else 1
+            candidates.append((is_highway, dist_km, [round(lon, 5), round(lat, 5)]))
+        if not candidates:
             return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][2]
+
+    def geocode_road(self, road_name, locality='', *, anchor_coords=None):
+        road_clean = ' '.join(str(road_name or '').split())
+        loc_clean = ' '.join(str(locality or '').split())
+        if not road_clean:
+            return None
+        # Never geocode a bare numbered road (e.g. "Jalan 5") without a locality.
+        if GENERIC_NUMBERED_ROAD.match(road_clean) and not loc_clean:
+            return None
+        anchor_key = f'{anchor_coords[0]:.2f},{anchor_coords[1]:.2f}' if anchor_coords else ''
+        query_key = f'{road_clean}|{loc_clean}|{anchor_key}'.strip().lower()
         with self.lock:
             if query_key in self.geocode_cache:
                 return self.geocode_cache[query_key]
         if self.demo:
             return None
-        # Respect Nominatim's 1 req/sec policy.
-        wait = 1.1 - (time.monotonic() - self.last_geocode)
-        if wait > 0:
-            time.sleep(wait)
-        self.last_geocode = time.monotonic()
-        q = ', '.join(part for part in (road_name, locality, 'Selangor', 'Malaysia') if part)
-        url = 'https://nominatim.openstreetmap.org/search?' + urlencode({
-            'q': q, 'format': 'json', 'limit': 1, 'countrycodes': 'my',
-            'viewbox': '100.75,3.94,102.02,2.55', 'bounded': 1,
-        })
+
+        queries = []
+        if loc_clean:
+            queries.append(f'{road_clean}, {loc_clean}, Selangor, Malaysia')
+            if ',' in loc_clean:
+                primary_loc = loc_clean.split(',', 1)[0].strip()
+                queries.append(f'{road_clean}, {primary_loc}, Malaysia')
+            queries.append(f'{road_clean}, {loc_clean}, Malaysia')
+        if not GENERIC_NUMBERED_ROAD.match(road_clean):
+            queries.append(f'{road_clean}, Selangor, Malaysia')
+
         coords = None
-        try:
-            req = Request(url, headers={'User-Agent': 'SelangorMonitoringDashboard/2.0 (pothole-geocoder)'})
-            with urlopen(req, context=TLS, timeout=8) as response:
-                rows = json.loads(response.read(64 * 1024))
-            if isinstance(rows, list) and rows:
-                lon, lat = point(rows[0].get('lon'), rows[0].get('lat'))
-                if lon is not None and lat is not None:
-                    coords = [round(lon, 5), round(lat, 5)]
-        except (OSError, HTTPError, ValueError, KeyError):
-            coords = None
+        seen_q = set()
+        for q in queries:
+            q_norm = q.lower()
+            if q_norm in seen_q:
+                continue
+            seen_q.add(q_norm)
+            # Respect Nominatim's 1 req/sec policy.
+            wait = 1.1 - (time.monotonic() - self.last_geocode)
+            if wait > 0:
+                time.sleep(wait)
+            self.last_geocode = time.monotonic()
+            url = 'https://nominatim.openstreetmap.org/search?' + urlencode({
+                'q': q, 'format': 'json', 'limit': 5, 'countrycodes': 'my',
+                'viewbox': '100.75,3.94,102.02,2.55', 'bounded': 1,
+            })
+            try:
+                req = Request(url, headers={'User-Agent': 'SelangorMonitoringDashboard/2.0 (pothole-geocoder)'})
+                with urlopen(req, context=TLS, timeout=8) as response:
+                    rows = json.loads(response.read(64 * 1024))
+                if isinstance(rows, list) and rows:
+                    coords = self._pick_best_geocode(rows, anchor_coords=anchor_coords)
+                    if coords:
+                        break
+            except (OSError, HTTPError, ValueError, KeyError):
+                continue
         with self.lock:
             self.geocode_cache[query_key] = coords
             self._save_geocode_cache()
@@ -695,28 +903,57 @@ class PotholeCollector:
             return None
         if FIXED_NOTE.search(text) or ZH_FIXED_NOTE.search(text):
             return None
+        if PROMO_OR_SPAM.search(text):
+            return None
         if x_flood.news.OUT_OF_STATE.search(text) or x_flood.ZH_OUT_OF_STATE.search(text):
+            return None
+        if NON_SELANGOR_NOISE.search(text):
             return None
 
         road_name = extract_road_name(text)
+        specific_spot = SPECIFIC_SPOT_PATTERN.search(text)
         found_places, _ = x_flood.resolve_places(text, self.places)
+        has_zh_context = bool(ZH_POTHOLE_IMPACT.search(text))
+        has_selangor_anchor = bool(
+            found_places or SELANGOR_ANCHOR_HANDLES.search(text) or SELANGOR_HIGHWAY_ANCHOR.search(text)
+        )
+        if not has_selangor_anchor:
+            return None
+        unambiguous_place = any(p['name'].lower() not in AMBIGUOUS_PLACES for p in found_places)
+        unambiguous_road = bool(road_name) and road_name.lower() not in AMBIGUOUS_PLACES
+        if not (has_zh_context or unambiguous_place or unambiguous_road or MALAYSIA_CONTEXT.search(text)):
+            return None
         point_places = [p for p in found_places if not p.get('area') and p.get('coordinates')]
-        locality = point_places[0]['name'] if point_places else (found_places[0]['name'] if found_places else '')
+        specific_points = [p for p in point_places if p['name'].lower() not in BROAD_TOWNS]
+        # Skip vague city/district-wide rants that do not name a road, highway, taman, or section.
+        if not (road_name or specific_spot or specific_points):
+            return None
 
-        coords = self.geocode_road(road_name, locality) if road_name else None
+        # Stage-2 semantic filter (free Gemini Flash Lite when configured) catches politics,
+        # metaphors, jokes, foreign locations, and non-actionable posts that bypass keywords.
+        ai_check = self.text_verifier(raw_text) if self.text_verifier else None
+        if ai_check is not None:
+            if not ai_check['is_valid'] and ai_check['confidence'] >= 60:
+                return None
+            if ai_check['road_name'] and not road_name:
+                road_name = ai_check['road_name']
+
+        locality = (
+            (ai_check['locality'] if ai_check and ai_check.get('locality') else '')
+            or (specific_points[0]['name'] if specific_points
+                else (point_places[0]['name'] if point_places else (found_places[0]['name'] if found_places else '')))
+        )
+        geocode_target = road_name or (specific_spot.group(0).strip() if specific_spot else '')
+        anchor_coords = (
+            specific_points[0]['coordinates'] if specific_points
+            else (point_places[0]['coordinates'] if point_places else None)
+        )
+        coords = self.geocode_road(geocode_target, locality, anchor_coords=anchor_coords) if geocode_target else None
         precision = 'Geocoded road (approximate)' if coords else 'Named locality (approximate)'
-        if not coords and point_places:
+        if not coords and specific_points:
+            coords = specific_points[0]['coordinates']
+        elif not coords and point_places and (road_name or specific_spot):
             coords = point_places[0]['coordinates']
-        if not coords and found_places:
-            area_id = found_places[0].get('area')
-            geom = self.places.areas.get(area_id) if area_id else None
-            if geom:
-                ring = geom['coordinates'][0] if geom.get('type') == 'Polygon' else (
-                    geom['coordinates'][0][0] if geom.get('type') == 'MultiPolygon' else []
-                )
-                if ring:
-                    coords = [sum(pt[0] for pt in ring) / len(ring), sum(pt[1] for pt in ring) / len(ring)]
-                    precision = 'General district/city area (approximate)'
         if not coords:
             return None
 
@@ -726,16 +963,21 @@ class PotholeCollector:
         first_line = next((line.strip() for line in raw_text.splitlines() if line.strip()), raw_text)
         headline = x_flood.clean_excerpt(first_line, 120) or 'Pothole report on X'
         description = x_flood.clean_excerpt(raw_text, 280) or headline
+        spot_label = road_name or (specific_spot.group(0).strip() if specific_spot else '')
+        display_road = spot_label or locality or f'Road in {district}'
+        if spot_label and locality and locality.lower() not in spot_label.lower() and spot_label.lower() not in locality.lower():
+            display_road = f'{spot_label}, {locality}'
+        ai_summary = f"AI triage: {ai_check['reason']}" if (ai_check and ai_check.get('reason')) else None
         return {
             'report_id': f'x-{identifier}',
             'source_kind': 'x_social',
             'url': f'https://x.com/i/web/status/{identifier}',
-            'road_name': road_name or locality or f'Road in {district}',
+            'road_name': display_road[:100],
             'district': district,
             'severity': 'Unverified',
             'verification_status': 'Unverified social report',
             'ai_confidence': None,
-            'ai_reason': None,
+            'ai_reason': ai_summary,
             'language': language,
             'headline': headline,
             'description': description,
