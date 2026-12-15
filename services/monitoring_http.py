@@ -40,6 +40,8 @@ HERMES_SCRIPT = Path(__file__).with_name('hermes_panel.js')
 POTHOLE_PANEL = Path(__file__).with_name('pothole_panel.html')
 POTHOLE_SCRIPT = Path(__file__).with_name('pothole_panel.js')
 FORECAST_BAR_SCRIPT = Path(__file__).with_name('forecast_bar.js')
+DEM_CONTROL_SCRIPT = Path(__file__).with_name('dem_control.js')
+DEM_OVERLAY_PNG = Path(__file__).with_name('selangor_dem_overlay.png')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 FORECAST_MAP = {
     '/map/flood-forecast-districts.geojson': 'districts',
@@ -286,10 +288,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         args = parse_qs(query, max_num_fields=4)
         horizon = args.get('horizon', ['3'])[0]
+        demo = args.get('demo', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
         if kind == 'districts':
-            self.json(self.server.flood_forecaster.districts_geojson(horizon), geo=True)
+            self.json(self.server.flood_forecaster.districts_geojson(horizon, demo=demo), geo=True)
         else:
-            self.json(self.server.flood_forecaster.stations_geojson(horizon), geo=True)
+            self.json(self.server.flood_forecaster.stations_geojson(horizon, demo=demo), geo=True)
 
     def send_pothole_photo(self, report_id):
         report_id = report_id.split('.', 1)[0]
@@ -323,6 +326,87 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         layers = self.server.x_collector.map_layers()
         self.json(layers[index], geo=True)
+
+    def send_dem_png(self):
+        if not DEM_OVERLAY_PNG.is_file():
+            self.send(404, 'Elevation overlay not available.')
+            return
+        data = DEM_OVERLAY_PNG.read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def elevation_query(self, query):
+        forecaster = getattr(self.server, 'flood_forecaster', None)
+        dem = getattr(forecaster, 'dem', None)
+        if dem is None or not dem.ready:
+            self.json({'error': 'Elevation DEM not loaded.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=8)
+        lon, lat = point(params.get('lon', [''])[0], params.get('lat', [''])[0])
+        if lon is None or lat is None:
+            self.json({'error': 'Provide valid lon and lat parameters.'}, status=400)
+            return
+        elev = dem.elevation_at(lon, lat)
+        if elev is None:
+            self.json({'elevation_m': None, 'zone': 'Outside Selangor DEM'})
+            return
+        if elev < 5.0:
+            zone = 'Coastal Plain'
+        elif elev < 20.0:
+            zone = 'Low Basin'
+        elif elev < 60.0:
+            zone = 'Valley'
+        elif elev < 180.0:
+            zone = 'Hills'
+        elif elev < 500.0:
+            zone = 'Foothills'
+        else:
+            zone = 'Mountain'
+        self.json({'elevation_m': elev, 'zone': zone, 'source': dem.source})
+
+    def simulate_rain_query(self, query):
+        forecaster = getattr(self.server, 'flood_forecaster', None)
+        if forecaster is None:
+            self.json({'error': 'Flood forecaster unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=12)
+        wetness = params.get('wetness', ['live'])[0]
+        horizon = params.get('horizon', ['3'])[0]
+        raw_spots = params.get('spots', [''])[0].strip()
+        if raw_spots:
+            spots = []
+            for part in raw_spots.split(';')[:12]:
+                bits = [b.strip() for b in part.split(',')]
+                if len(bits) >= 2:
+                    lo, la = point(bits[0], bits[1])
+                    if lo is not None and la is not None:
+                        try:
+                            rn = float(bits[2]) if len(bits) >= 3 else 45.0
+                        except ValueError:
+                            rn = 45.0
+                        spots.append({'lon': lo, 'lat': la, 'rain': rn})
+            if not spots:
+                self.json({'error': 'Provide valid spots coordinates.'}, status=400)
+                return
+            self.json(forecaster.simulate_rain_multi(spots, wetness_mode=wetness, horizon=horizon))
+            return
+        lon, lat = point(params.get('lon', [''])[0], params.get('lat', [''])[0])
+        if lon is None or lat is None:
+            self.json({'error': 'Provide valid lon and lat coordinates.'}, status=400)
+            return
+        try:
+            rain = float(params.get('rain', ['45'])[0])
+        except ValueError:
+            rain = 45.0
+        self.json(forecaster.simulate_rain(lon, lat, extra_rain_mm_hr=rain, wetness_mode=wetness, horizon=horizon))
 
     def saved_feed(self, feed):
         saved = self.server.store.latest(feed)
@@ -421,6 +505,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, POTHOLE_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/forecast-bar.js' and FORECAST_BAR_SCRIPT.is_file():
             self.send(200, FORECAST_BAR_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/dem-control.js' and DEM_CONTROL_SCRIPT.is_file():
+            self.send(200, DEM_CONTROL_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
+            self.send_dem_png()
+        elif resource == '/api/elevation':
+            self.elevation_query(query)
+        elif resource == '/api/simulate-rain':
+            self.simulate_rain_query(query)
         elif resource == '/geolibre-runtime-config.js':
             # GeoLibre deliberately excludes runtime config from the PWA precache.
             config = self.server.web_dist / 'geolibre-runtime-config.js'
@@ -449,6 +541,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.social_map(SOCIAL_MAP[path])
         elif path in FORECAST_MAP:
             self.flood_forecast_map(FORECAST_MAP[path], query)
+        elif path == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
+            self.send_dem_png()
+        elif path == '/api/elevation':
+            self.elevation_query(query)
+        elif path == '/api/simulate-rain':
+            self.simulate_rain_query(query)
         elif path == '/map/potholes.geojson':
             self.pothole_map(public_origin=self.full_web_origin())
         elif path.startswith('/map/pothole-photo/'):

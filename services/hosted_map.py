@@ -25,7 +25,7 @@ CONTEXT_LAYERS = {'selangor-jps-rivers', 'selangor-district-boundaries', 'jps-ca
 PUBLIC_LAYERS = JPS_LAYERS.keys() | NEWS_LAYERS.keys() | SOCIAL_LAYERS.keys() | POTHOLE_LAYERS.keys() | FORECAST_LAYERS.keys() | CONTEXT_LAYERS
 PUBLIC_FEEDS = set(JPS_LAYERS.values()) | {'flood-news', 'x-flood', 'potholes', 'flood-forecast'}
 MONITORING_PLUGIN = 'selangor-monitoring-dashboard'
-FULL_WEB_LAYERS = PUBLIC_LAYERS | {'selangor-district-rainfall-live-layer'}
+FULL_WEB_LAYERS = PUBLIC_LAYERS
 FULL_WEB_PROJECT_FIELDS = (
     'version', 'name', 'mapView', 'basemapStyleUrl', 'basemapVisible', 'basemapOpacity',
     'selectedLayerId', 'legend', 'blankBackgroundColor', 'interaction', 'bookmarks', 'layerGroups',

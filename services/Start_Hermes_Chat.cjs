@@ -135,7 +135,7 @@ async function serveTools() {
     }),
   }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
   server.registerTool('flood_risk_forecast', {
-    description: 'Compute the dashboard’s experimental short-term (Now, +1h, +3h, or +6h) flood risk nowcast across all Selangor, Kuala Lumpur, and Putrajaya districts (or one district) using JPS water-level rise rates, current alert margins, today’s rainfall, and Open-Meteo precipitation forecasts. Returns district risk tiers (Low, Elevated, High, Critical), rising gauges with estimated time to threshold, and a map_action token for a Visualize on map button. Always label results clearly as an experimental nowcast estimate separate from official JPS/METMalaysia warnings.',
+    description: 'Compute the dashboard’s experimental short-term (Now, +1h, +3h, or +6h) hybrid flood risk nowcast across all Selangor, Kuala Lumpur, and Putrajaya districts (or one district) purely from live JPS telemetry (water-level rise rates, MFD confirmation, local IDW nearest-3 rain gauges, 3-hour catchment rainfall, 7-day API soil wetness, coastal/tidal flags, and pooled ML Alert probability). Returns district risk tiers (Low, Elevated, High, Critical), rising gauges with estimated time to threshold, and a map_action token for a Visualize on map button. Always label results clearly as an experimental nowcast estimate separate from official JPS/METMalaysia warnings.',
     inputSchema: z.object({
       horizon: z.number().int().refine((v) => [0, 1, 3, 6].includes(v), { message: 'Choose horizon 0, 1, 3, or 6 hours.' }).default(3),
       district: district.optional(),

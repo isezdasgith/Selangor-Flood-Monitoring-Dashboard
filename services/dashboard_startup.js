@@ -82,6 +82,7 @@
     };
     inject('selangor-pothole-ui', '/full/pothole-panel.js');
     inject('selangor-flood-outlook-bar', '/full/forecast-bar.js');
+    inject('selangor-dem-control-script', '/full/dem-control.js');
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadExtraUi, { once: true });
   else loadExtraUi();

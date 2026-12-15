@@ -1,30 +1,33 @@
-"""Short-term (1-6h) Selangor flood risk nowcast combining JPS trends, rainfall, and Open-Meteo forecasts."""
+"""Hybrid 1-6h Selangor flood risk nowcast: 100% live JPS telemetry (QC/MFD + IDW local rain + 7d API + Pooled ML).
+
+Methodological foundations:
+- Nevo et al. (2022): Operational data validation + stage delta forecasting
+- Snieder, Alobaidi & Khan (2025): Minimum Flood Duration (MFD) + calibrated threshold-exceedance classification
+- Munoz et al. (2021): Regularized linear/logistic multi-state warning stability on short archives
+- Asri & Mahmud (2025): 7-day exponentially decayed Antecedent Precipitation Index (API) & local rainfall-runoff
+- NAHRIM / Selangor coastal hydrology: Low-elevation estuarine/tidal backwater flagging
+"""
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
-import ssl
 import threading
 import time
-from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
+from flood_ml import PooledFloodML, compute_api_7d, idw_nearest_rain, is_coastal_gauge
 from monitoring_queries import SEVERITY, number, snapshot_record
 from monitoring_store import MYT, point, station_code, station_district, station_snapshot, utc_now
+from selangor_dem import SelangorDEM
 
 
 ROOT = Path(__file__).resolve().parent
 PROJECT_PATH = ROOT.parent / 'SelangorMonitoring.geolibre'
 UTC = timezone.utc
 VALID_HORIZONS = (0, 1, 3, 6)
-WEATHER_CACHE_SECONDS = 30 * 60
 SNAPSHOT_CACHE_SECONDS = 45
-
-TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-TLS.load_default_certs()
 
 DISTRICT_CENTERS = {
     'SABAK BERNAM': (101.09, 3.68),
@@ -60,7 +63,36 @@ RISK_STYLES = {
     },
 }
 
-DISCLAIMER = 'Experimental nowcast estimate (JPS trends + Open-Meteo rain). Follow official JPS & METMalaysia warnings.'
+GRADIENT_RAMPS = {
+    'Critical': (
+        (1.00, '#38bdf8', 0.11),
+        (0.80, '#facc15', 0.16),
+        (0.60, '#fb923c', 0.22),
+        (0.40, '#ef4444', 0.28),
+        (0.22, '#dc2626', 0.38),
+    ),
+    'High': (
+        (1.00, '#38bdf8', 0.10),
+        (0.80, '#fde047', 0.15),
+        (0.60, '#fb923c', 0.21),
+        (0.40, '#f97316', 0.27),
+        (0.22, '#ea580c', 0.35),
+    ),
+    'Elevated': (
+        (1.00, '#2dd4bf', 0.09),
+        (0.80, '#a3e635', 0.14),
+        (0.60, '#fde047', 0.19),
+        (0.40, '#facc15', 0.25),
+        (0.22, '#eab308', 0.32),
+    ),
+    'Low': (
+        (1.00, '#0d9488', 0.08),
+        (0.58, '#14b8a6', 0.14),
+        (0.28, '#2dd4bf', 0.20),
+    ),
+}
+
+DISCLAIMER = 'Experimental early-warning estimate (live JPS sensors + local ML + 30m ESA Copernicus DEM terrain spread). Always follow official JPS & METMalaysia alerts.'
 
 
 def normalize_horizon(raw):
@@ -75,20 +107,52 @@ def horizon_label(horizon):
     return 'Now (current)' if horizon == 0 else f'Next +{horizon}h'
 
 
+def _api_wetness_label(api_mm):
+    if api_mm is None:
+        return 'Unavailable'
+    if api_mm >= 100.0:
+        return f'{api_mm:.1f} mm (Saturated)'
+    if api_mm >= 55.0:
+        return f'{api_mm:.1f} mm (Wet)'
+    if api_mm >= 20.0:
+        return f'{api_mm:.1f} mm (Moist)'
+    return f'{api_mm:.1f} mm (Dry)'
+
+
 def _load_project_geometries(project_path=PROJECT_PATH):
     try:
         proj = json.loads(Path(project_path).read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
-        return {}, {}
+        return {}, {}, []
     geometries = {}
     station_coords = {}
+    river_segments = []
     for layer in proj.get('layers', []):
         lid = layer.get('id')
-        if lid in ('selangor-district-boundaries', 'selangor-district-rainfall-live-layer') and not geometries:
+        if lid == 'selangor-district-boundaries' and not geometries:
             for feat in (layer.get('geojson') or {}).get('features', []):
                 name = station_district((feat.get('properties') or {}).get('District'))
                 if name and feat.get('geometry'):
                     geometries[name] = feat['geometry']
+        elif lid == 'selangor-jps-rivers':
+            for feat in (layer.get('geojson') or {}).get('features', []):
+                geom = feat.get('geometry') or {}
+                gtype = geom.get('type')
+                lines = [geom.get('coordinates') or []] if gtype == 'LineString' else (
+                    geom.get('coordinates') or [] if gtype == 'MultiLineString' else []
+                )
+                for line in lines:
+                    if len(line) < 2:
+                        continue
+                    step = max(1, len(line) // 6)
+                    for idx in range(0, len(line) - 1, step):
+                        p1 = line[idx]
+                        p2 = line[min(len(line) - 1, idx + step)]
+                        dx = p2[0] - p1[0]
+                        dy = p2[1] - p1[1]
+                        if dx * dx + dy * dy < 1e-8:
+                            continue
+                        river_segments.append(((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, math.atan2(dy, dx)))
         elif lid in ('selangor-jps-water', 'selangor-jps-alerts', 'selangor-jps-rain'):
             for feat in (layer.get('geojson') or {}).get('features', []):
                 props = feat.get('properties') or {}
@@ -98,7 +162,160 @@ def _load_project_geometries(project_path=PROJECT_PATH):
                     lon, lat = point(coords[0], coords[1])
                     if lon is not None and lat is not None:
                         station_coords[code] = [round(lon, 5), round(lat, 5)]
-    return geometries, station_coords
+    return geometries, station_coords, river_segments
+
+
+def _nearest_river_angle(lon, lat, river_segments, max_km=2.5):
+    """Find local river channel bearing (radians) near a gauge so gradients align with the river."""
+    if not river_segments:
+        return None
+    cos_lat = math.cos(math.radians(lat))
+    best_d2 = max_km * max_km
+    best_angle = None
+    for rx, ry, ang in river_segments:
+        dx = (rx - lon) * 111.32 * cos_lat
+        dy = (ry - lat) * 110.57
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2 = d2
+            best_angle = ang
+    return best_angle
+
+
+def _compute_flash_flood_prob(local_1h, local_3h, slope_1h, slope_3h, accel, api_7d, s_norm, horizon):
+    """Rain-driven rapid flash-flood probability (0-99%), distinct from dry coastal high tides."""
+    r1 = max(0.0, float(local_1h or 0.0))
+    r3 = max(0.0, float(local_3h or 0.0))
+    sl = max(0.0, float(slope_1h if slope_1h is not None else (slope_3h or 0.0)))
+    ac = max(0.0, float(accel or 0.0))
+    api = max(0.0, float(api_7d or 0.0))
+    sn = max(0.0, min(1.5, float(s_norm or 0.0)))
+
+    # Without active local rainfall, rapid river rise is tidal/upstream routing rather than local flash flood.
+    if r1 < 2.0 and r3 < 5.0:
+        base = min(7, max(1, int(round(1.0 + r1 * 1.5 + r3 * 0.5 + sl * 4.0))))
+        return base, f'{base}% (Low — no active local storm)'
+
+    wet_mult = 1.32 if api >= 90.0 else (1.16 if api >= 45.0 else 1.0)
+    rain_score = (r1 / 22.0) * 1.35 + (r3 / 42.0) * 0.95
+    surge_score = (sl / 0.22) * 1.05 + (ac / 0.15) * 0.45 + sn * 0.55
+    horizon_boost = 0.15 if horizon >= 3 else 0.0
+    z = -2.35 + (rain_score + surge_score) * wet_mult + horizon_boost
+    prob = int(round(100.0 / (1.0 + math.exp(-max(-10.0, min(10.0, z))))))
+    prob = max(2, min(98, prob))
+    if prob >= 75:
+        lbl = 'Very high — intense rain + rapid surge'
+    elif prob >= 50:
+        lbl = 'High — heavy rain driving fast rise'
+    elif prob >= 25:
+        lbl = 'Moderate — active rain in catchment'
+    else:
+        lbl = 'Low — light rain so far'
+    return prob, f'{prob}% ({lbl})'
+
+
+def _hydraulic_spread_km(risk_level, proj_level, thresholds, slope_m_hr, coastal, flash_prob):
+    """Estimate outer Gaussian spread radius (km) from excess river stage (sqrt scaling) & floodplain flatness."""
+    alert = thresholds.get('alert')
+    normal = thresholds.get('normal')
+    danger = thresholds.get('danger')
+    if alert is not None and proj_level is not None:
+        base = normal if (normal is not None and normal < alert) else alert - 1.0
+        top = danger if (danger is not None and danger > alert) else alert + max(0.5, alert - base)
+        span = max(0.4, top - base)
+        excess = max(0.0, (proj_level - alert) / span)
+    else:
+        excess = 0.0
+    momentum = 0.25 * max(0.0, float(slope_m_hr or 0.0))
+    rain_push = 0.35 * max(0.0, (flash_prob - 25.0) / 75.0)
+    terrain_flatness = 1.42 if coastal else 0.88
+    raw = (1.55 + 2.75 * math.sqrt(max(0.0, excess + momentum + rain_push))) * terrain_flatness
+    bounds = {
+        'Critical': (4.4, 7.2),
+        'High': (3.2, 5.6),
+        'Elevated': (2.3, 4.1),
+        'Low': (1.4, 2.2),
+    }
+    lo, hi = bounds.get(risk_level, (1.4, 2.2))
+    return round(max(lo, min(hi, raw)), 1)
+
+
+def _gaussian_ellipse_polygon(lon, lat, radius_km, angle_rad=None, steps=36):
+    """Build a smooth GeoJSON Polygon ellipse oriented along the river channel (anisotropic Gaussian contour)."""
+    along = radius_km * (1.42 if angle_rad is not None else 1.0)
+    across = radius_km * (0.82 if angle_rad is not None else 1.0)
+    ang = angle_rad or 0.0
+    ca, sa = math.cos(ang), math.sin(ang)
+    cos_lat = max(0.2, math.cos(math.radians(lat)))
+    ring = []
+    for i in range(steps):
+        t = (2.0 * math.pi * i) / steps
+        lx = along * math.cos(t)
+        ly = across * math.sin(t)
+        rx = lx * ca - ly * sa
+        ry = lx * sa + ly * ca
+        plon = round(lon + rx / (111.32 * cos_lat), 5)
+        plat = round(lat + ry / 110.57, 5)
+        ring.append([plon, plat])
+    ring.append(ring[0])
+    return {'type': 'Polygon', 'coordinates': [ring]}
+
+
+RISING_WATCH_FAST_SLOPE = 0.12        # m/hr (12 cm/hr): genuine surge even on a low river
+RISING_WATCH_NEAR_ALERT_SLOPE = 0.06  # m/hr (6 cm/hr): steady climb when already >= 60% of the way to Alert
+RISING_WATCH_NEAR_ALERT_FRAC = 0.60
+
+
+def _fraction_to_alert(st):
+    """Return how far (0.0..1.0+) a gauge sits between its Normal baseline and official Alert limit."""
+    th = st.get('thresholds_m') or {}
+    alert = th.get('alert')
+    lvl = st.get('water_level_m')
+    if alert is None or lvl is None:
+        return None
+    normal = th.get('normal')
+    if normal is not None and normal < alert:
+        base = normal
+    else:
+        danger = th.get('danger')
+        span = (danger - alert) if (danger is not None and danger > alert) else 1.5
+        base = alert - max(1.0, span)
+    denom = alert - base
+    if denom <= 0.05:
+        return 1.0 if lvl >= alert else 0.0
+    return (lvl - base) / denom
+
+
+def _is_notable_watch_station(st, include_spikes=False):
+    """Adaptive visibility filter: always show Elevated+, or Low gauges with a real surge / high-water climb."""
+    if st.get('risk_rank', 0) >= 1:
+        return True
+    if include_spikes and st.get('sensor_spike'):
+        return True
+    slope = st.get('slope_m_hr')
+    if slope is None:
+        return False
+    if slope >= RISING_WATCH_FAST_SLOPE:
+        return True
+    if slope >= RISING_WATCH_NEAR_ALERT_SLOPE:
+        frac = _fraction_to_alert(st)
+        if frac is not None and frac >= RISING_WATCH_NEAR_ALERT_FRAC:
+            return True
+    return False
+
+
+def _jps_rain_intensity_label(mm_hr):
+    """Official Public InfoBanjir / JPS Selangor hourly rainfall intensity scale."""
+    v = float(mm_hr or 0.0)
+    if v <= 0.0:
+        return 'No rain'
+    if v <= 10.0:
+        return 'Light (JPS 1–10 mm/h)'
+    if v <= 30.0:
+        return 'Moderate (JPS 11–30 mm/h)'
+    if v <= 60.0:
+        return 'Heavy (JPS 31–60 mm/h)'
+    return 'Very Heavy (JPS >60 mm/h)'
 
 
 def _detect_single_reading_spike(samples):
@@ -118,8 +335,14 @@ def _detect_single_reading_spike(samples):
     return None
 
 
+def _mfd_confirmed(samples, threshold_val):
+    """Minimum Flood Duration (Snieder et al., 2025): confirm >=2 consecutive readings at/above threshold."""
+    if threshold_val is None or len(samples) < 2:
+        return None
+    return samples[-1][1] >= threshold_val and samples[-2][1] >= threshold_val
+
+
 def _ols_slope_m_per_hr(samples):
-    """Compute ordinary least-squares water-level slope (m/hr) from [(ts_sec, level_m), ...]."""
     if len(samples) < 2:
         return None
     span_hours = (samples[-1][0] - samples[0][0]) / 3600.0
@@ -134,10 +357,19 @@ def _ols_slope_m_per_hr(samples):
     if denom <= 1e-6:
         return 0.0
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
-    # Clamp implausible telemetry jumps.
     if abs(slope) > 2.5:
         return None
     return max(-1.5, min(1.5, round(slope, 3)))
+
+
+def _recent_1h_slope(samples):
+    if len(samples) < 2:
+        return None
+    cutoff = samples[-1][0] - 4500.0  # last ~75 min
+    recent = [s for s in samples if s[0] >= cutoff]
+    if len(recent) < 2:
+        return None
+    return _ols_slope_m_per_hr(recent)
 
 
 def _threshold_margin(level, thresholds):
@@ -150,6 +382,17 @@ def _threshold_margin(level, thresholds):
     if level >= alert:
         return 1.0
     return None
+
+
+def _normalized_stage_nd(level, thresholds):
+    normal = thresholds.get('normal')
+    alert = thresholds.get('alert')
+    danger = thresholds.get('danger')
+    if level is None or alert is None:
+        return None
+    base = normal if (normal is not None and normal < alert) else alert - 1.0
+    top = danger if (danger is not None and danger > alert) else alert + max(0.5, alert - base)
+    return round(max(-1.5, min(2.5, (level - base) / max(0.5, top - base))), 3)
 
 
 def _next_threshold_eta(level, thresholds, slope):
@@ -166,110 +409,54 @@ def _next_threshold_eta(level, thresholds, slope):
 
 
 class FloodForecaster:
-    """Computes cached 1-6h experimental flood risk forecasts from PostgreSQL JPS data + Open-Meteo."""
+    """Computes cached 1-6h hybrid flood risk forecasts purely from live PostGIS JPS telemetry + IDW/API + Pooled ML."""
 
-    def __init__(self, store, *, project_path=PROJECT_PATH, weather_fetcher=None):
+    def __init__(self, store, *, project_path=PROJECT_PATH):
         self.store = store
-        self.geometries, self.project_station_coords = _load_project_geometries(project_path)
-        self.weather_fetcher = weather_fetcher or self._fetch_open_meteo
+        self.geometries, self.project_station_coords, self.river_segments = _load_project_geometries(project_path)
+        self.ml = PooledFloodML()
+        self.dem = SelangorDEM()
         self.lock = threading.Lock()
-        self._weather = None
-        self._weather_fetched_mono = 0.0
         self._computed = {}
         self._computed_at = {}
         self._db_station_coords = {}
         self._db_coords_fetched_mono = 0.0
 
-    def _fetch_open_meteo(self):
-        districts = list(DISTRICT_CENTERS.keys())
-        lats = ','.join(f'{DISTRICT_CENTERS[d][1]:.4f}' for d in districts)
-        lons = ','.join(f'{DISTRICT_CENTERS[d][0]:.4f}' for d in districts)
-        url = 'https://api.open-meteo.com/v1/forecast?' + urlencode({
-            'latitude': lats,
-            'longitude': lons,
-            'hourly': 'precipitation,weather_code',
-            'forecast_days': 2,
-            'timezone': 'GMT',
-            'cell_selection': 'nearest',
-        })
-        req = Request(url, headers={'User-Agent': 'SelangorMonitoringDashboard/2.0 (flood-forecast)'})
-        with urlopen(req, context=TLS, timeout=12) as response:
-            body = json.loads(response.read(512 * 1024))
-        rows = body if isinstance(body, list) else [body]
-        if len(rows) != len(districts):
-            raise ValueError('Incomplete Open-Meteo batch response.')
-        parsed = {'fetched_at': utc_now().isoformat(), 'districts': {}}
-        for district, row in zip(districts, rows):
-            hourly = row.get('hourly') or {}
-            times = hourly.get('time') or []
-            precip = hourly.get('precipitation') or []
-            parsed['districts'][district] = [
-                {'time_utc': t, 'mm': float(p) if p is not None else 0.0}
-                for t, p in zip(times, precip)
-            ]
-        return parsed
-
-    def _get_weather(self):
-        now_mono = time.monotonic()
-        with self.lock:
-            if self._weather is not None and now_mono - self._weather_fetched_mono < WEATHER_CACHE_SECONDS:
-                return self._weather
+    def _recent_district_rain_3h(self, now_utc):
+        """Observed 3-hour cumulative catchment rainfall per district from JPS rain gauges."""
+        if self.store is None:
+            return {}
+        since = now_utc - timedelta(hours=3)
         try:
-            fresh = self.weather_fetcher()
-            with self.lock:
-                self._weather = fresh
-                self._weather_fetched_mono = time.monotonic()
-            if self.store is not None:
-                try:
-                    self.store.save_feed_json('flood_forecast_weather', fresh, utc_now())
-                except Exception:
-                    pass
-            return fresh
+            with self.store.connect() as db:
+                rows = db.execute('''
+                    SELECT district, date_trunc('hour', observed_at) AS hr,
+                           AVG(CASE WHEN payload->>'hourlyRainfall' ~ '^[0-9]+(\\.[0-9]+)?$'
+                               THEN (payload->>'hourlyRainfall')::double precision END) AS avg_hr,
+                           MAX(CASE WHEN payload->>'hourlyRainfall' ~ '^[0-9]+(\\.[0-9]+)?$'
+                               THEN (payload->>'hourlyRainfall')::double precision END) AS max_hr
+                    FROM selangor_monitoring.jps_records
+                    WHERE feed IN ('rain', 'territories-rain')
+                      AND observed_at >= %s AND observed_at <= %s
+                      AND district IS NOT NULL
+                    GROUP BY district, date_trunc('hour', observed_at)
+                ''', (since, now_utc)).fetchall()
         except Exception:
-            with self.lock:
-                if self._weather is not None:
-                    return self._weather
-            if self.store is not None:
-                try:
-                    saved = self.store.feed_json('flood_forecast_weather')
-                    if isinstance(saved, dict) and isinstance(saved.get('districts'), dict):
-                        with self.lock:
-                            self._weather = saved
-                            self._weather_fetched_mono = time.monotonic() - (WEATHER_CACHE_SECONDS - 180)
-                        return saved
-                except Exception:
-                    pass
-            return {'fetched_at': None, 'districts': {}}
-
-    @staticmethod
-    def _rain_window_mm(weather, district, now_utc, horizon):
-        hours = max(1, horizon)
-        series = (weather.get('districts') or {}).get(district) or []
-        if not series:
-            return None
-        floor = now_utc.replace(minute=0, second=0, microsecond=0)
-        end = floor + timedelta(hours=hours)
-        total = 0.0
-        matched = 0
-        for item in series:
-            try:
-                ts = datetime.fromisoformat(str(item['time_utc']).replace('Z', '+00:00'))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=UTC)
-            except ValueError:
-                continue
-            if floor <= ts < end:
-                total += max(0.0, float(item.get('mm') or 0.0))
-                matched += 1
-        return round(total, 1) if matched else None
+            return {}
+        totals = defaultdict(float)
+        for r in rows:
+            dist = station_district(r['district'])
+            if dist:
+                totals[dist] += 0.6 * float(r['avg_hr'] or 0.0) + 0.4 * float(r['max_hr'] or 0.0)
+        return {k: round(v, 1) for k, v in totals.items()}
 
     def _build_forecast(self, horizon, now_utc=None):
         now_utc = now_utc or utc_now()
         now_myt = now_utc.astimezone(MYT)
         feeds = self.store.feeds() if self.store is not None else {}
-        weather = self._get_weather()
+        rain_3h_by_district = self._recent_district_rain_3h(now_utc)
 
-        # 1. Fetch last 3.5 hours of water-level history in one query for rate-of-rise trends.
+        # 1. Fetch last 3.5 hours of water-level history in one query for rate-of-rise & MFD.
         series_by_code = defaultdict(list)
         if self.store is not None:
             try:
@@ -282,22 +469,7 @@ class FloodForecaster:
             except Exception:
                 pass
 
-        # 2. Gather current rainfall by district.
-        rain_today_by_district = defaultdict(list)
-        rain_hour_by_district = defaultdict(list)
-        for row in station_snapshot(feeds, 'rain'):
-            dist = station_district(row.get('districtName'))
-            if not dist:
-                continue
-            rec = snapshot_record(row, 'rain', now_utc)
-            if rec['freshness'] != 'current':
-                continue
-            if rec['rain_since_midnight_mm'] is not None:
-                rain_today_by_district[dist].append(rec['rain_since_midnight_mm'])
-            if rec['rain_last_hour_mm'] is not None:
-                rain_hour_by_district[dist].append(rec['rain_last_hour_mm'])
-
-        # 3. Evaluate every current JPS water-level station (with coordinate fallback from alerts, DB, and project file).
+        # 2. Build coordinate lookup (project file + PostgreSQL + alerts).
         known_coords = dict(self.project_station_coords)
         now_mono = time.monotonic()
         if self.store is not None and (not self._db_station_coords or now_mono - self._db_coords_fetched_mono > 600):
@@ -313,6 +485,41 @@ class FloodForecaster:
             if c and lon is not None and lat is not None:
                 known_coords[c] = [round(lon, 5), round(lat, 5)]
 
+        # 3. Gather current rainfall & 7-day API per rain gauge (for spatial IDW coupling) and per district.
+        rain_today_by_district = defaultdict(list)
+        rain_hour_by_district = defaultdict(list)
+        api_by_district = defaultdict(list)
+        rain_points = []
+        for row in station_snapshot(feeds, 'rain'):
+            dist = station_district(row.get('districtName'))
+            code = station_code(row)
+            if not dist:
+                continue
+            rec = snapshot_record(row, 'rain', now_utc)
+            if rec['freshness'] != 'current':
+                continue
+            r_1h = rec['rain_last_hour_mm']
+            r_today = rec['rain_since_midnight_mm']
+            api_7d = compute_api_7d(row.get('previousReadings'), r_today or 0.0) if row.get('previousReadings') is not None else r_today
+            if r_today is not None:
+                rain_today_by_district[dist].append(r_today)
+            if r_1h is not None:
+                rain_hour_by_district[dist].append(r_1h)
+            if api_7d is not None:
+                api_by_district[dist].append(api_7d)
+            lon, lat = point(row.get('longitude'), row.get('latitude'))
+            xy = [round(lon, 5), round(lat, 5)] if (lon is not None and lat is not None) else known_coords.get((code or '').upper())
+            if xy:
+                rain_points.append({
+                    'name': rec['station_name'] or code or dist,
+                    'district': dist.title(),
+                    'xy': xy,
+                    'rain_1h': r_1h,
+                    'rain_today': r_today,
+                    'api_7d': api_7d,
+                })
+
+        # 4. Evaluate every current JPS water-level station.
         latest_water = {}
         for row in station_snapshot(feeds, 'water'):
             dist = station_district(row.get('districtName'))
@@ -330,11 +537,6 @@ class FloodForecaster:
             if prior is None or (rec['observed_at_myt'] and (not prior['observed_at_myt'] or rec['observed_at_myt'] > prior['observed_at_myt'])):
                 latest_water[code.upper()] = rec
 
-        forecast_rain_by_district = {
-            dist: self._rain_window_mm(weather, dist, now_utc, horizon)
-            for dist in DISTRICT_CENTERS
-        }
-
         stations_out = []
         stations_by_district = defaultdict(list)
         for code_upper, rec in latest_water.items():
@@ -346,52 +548,103 @@ class FloodForecaster:
             cat = rec['category'] or 'normal'
             station_samples = series_by_code.get(code_upper, [])
             spike = _detect_single_reading_spike(station_samples)
-            slope = None if spike else _ols_slope_m_per_hr(station_samples)
-            rain_h = forecast_rain_by_district.get(dist)
-            rain_h_val = rain_h if rain_h is not None else 0.0
+            slope_3h = None if spike else _ols_slope_m_per_hr(station_samples)
+            slope_1h = None if spike else _recent_1h_slope(station_samples)
+            slope = slope_3h if slope_3h is not None else slope_1h
+            accel = (round(slope_1h - slope_3h, 3) if (slope_1h is not None and slope_3h is not None) else 0.0)
+
+            # Spatial IDW local rainfall + 7-day API from 3 nearest live rain gauges.
+            local_rain = idw_nearest_rain(rec['coordinates'], rain_points, k=3, max_km=18.0)
             dist_today_max = max(rain_today_by_district.get(dist, [0.0]))
             dist_hour_max = max(rain_hour_by_district.get(dist, [0.0]))
-            margin = None if spike else _threshold_margin(level, thresholds)
+            dist_api_avg = round(sum(api_by_district[dist]) / len(api_by_district[dist]), 1) if api_by_district[dist] else None
+            local_1h = local_rain['rain_1h'] if (local_rain and local_rain['rain_1h'] is not None) else dist_hour_max
+            local_today = local_rain['rain_today'] if (local_rain and local_rain['rain_today'] is not None) else dist_today_max
+            local_api = local_rain['api_7d'] if (local_rain and local_rain['api_7d'] is not None) else dist_api_avg
 
+            dist_3h_rain = rain_3h_by_district.get(dist, 0.0)
+            local_3h = round(max(local_1h or 0.0, dist_3h_rain), 1)
+            coastal = is_coastal_gauge(dist, thresholds, level)
+            margin = None if spike else _threshold_margin(level, thresholds)
+            s_norm = None if spike else _normalized_stage_nd(level, thresholds)
+            mfd_ok = _mfd_confirmed(station_samples, thresholds.get('alert')) if cat in ('alert', 'warning', 'danger') else None
+
+            ml_pred = None
             if spike:
                 proj_level = spike['baseline_m']
                 risk = 'Low'
                 next_thresh, eta_hrs = None, None
                 eta_text = 'Awaiting second consecutive reading to confirm'
                 trend_text = f"Unconfirmed {spike['delta_m']:+.2f} m jump in {spike['dt_min']}m (prev {spike['baseline_m']:.2f} m)"
+                mfd_text = 'Unconfirmed sudden jump (monitoring)'
             else:
-                # Conservative projected water level at +horizon hours.
+                # Physics/IDW/API stage projection driven purely by observed JPS trends & catchment rain.
                 effective_hours = min(float(horizon), 4.0) * 0.85 if horizon > 0 else 0.0
-                trend_lift = max(0.0, slope or 0.0) * effective_hours
-                span = (thresholds['alert'] - thresholds['normal']) if (thresholds.get('alert') is not None and thresholds.get('normal') is not None and thresholds['alert'] > thresholds['normal']) else None
+                # Use faster of 3h trend and recent 1h acceleration when rain is actively falling.
+                eff_slope = max(0.0, slope or 0.0)
+                if slope_1h is not None and slope_1h > eff_slope and (local_1h >= 5.0 or local_3h >= 12.0):
+                    eff_slope = 0.5 * eff_slope + 0.5 * slope_1h
+                trend_lift = eff_slope * effective_hours
+                span = (thresholds['alert'] - thresholds['normal']) if (
+                    thresholds.get('alert') is not None and thresholds.get('normal') is not None and thresholds['alert'] > thresholds['normal']
+                ) else None
+                # Wet/saturated catchment (high 7-day API) converts more recent rainfall into downstream runoff.
+                api_factor = 1.25 if (local_api or 0.0) >= 85.0 else (1.12 if (local_api or 0.0) >= 45.0 else 1.0)
                 rain_lift = 0.0
-                if horizon > 0 and span is not None and rain_h_val >= 5.0:
-                    rain_lift = min(0.35 * span, (rain_h_val / 45.0) * 0.35 * span)
-                proj_level = round(level + trend_lift + rain_lift, 2)
+                if horizon > 0 and span is not None and ((local_1h or 0.0) >= 6.0 or local_3h >= 15.0):
+                    # Observed catchment rainfall still routing downstream over the 1-6h concentration window.
+                    forcing = 0.65 * local_3h + 0.85 * (local_1h or 0.0)
+                    rain_lift = min(0.38 * span, (forcing / 50.0) * 0.35 * span * api_factor)
+                physics_proj = level + trend_lift + rain_lift
+
+                # Pooled ML hybrid prediction (Ridge delta + calibrated Logistic Alert probability).
+                if horizon > 0 and s_norm is not None and thresholds.get('alert') is not None:
+                    base = thresholds['normal'] if (thresholds.get('normal') is not None and thresholds['normal'] < thresholds['alert']) else thresholds['alert'] - 1.0
+                    dist_to_alert = max(-3.0, min(2.5, (level - thresholds['alert']) / max(0.3, thresholds['alert'] - base)))
+                    ml_pred = self.ml.predict(horizon, {
+                        's_norm': s_norm,
+                        'dist_to_alert': dist_to_alert,
+                        'slope_1h': slope_1h if slope_1h is not None else (slope or 0.0),
+                        'slope_3h': slope_3h if slope_3h is not None else (slope or 0.0),
+                        'accel': accel,
+                        'local_rain_1h': local_1h or 0.0,
+                        'local_rain_3h': local_3h,
+                        'local_rain_today': local_today or 0.0,
+                        'api_7d': local_api or 0.0,
+                        'coastal_flag': 1.0 if coastal else 0.0,
+                    })
+
+                if ml_pred and ml_pred.get('delta_m') is not None:
+                    ml_proj = level + ml_pred['delta_m']
+                    proj_level = round(0.60 * physics_proj + 0.40 * ml_proj, 2)
+                else:
+                    proj_level = round(physics_proj, 2)
 
                 def _crosses(name):
                     limit = thresholds.get(name)
                     return limit is not None and proj_level >= limit
 
-                # Determine experimental risk tier.
+                ml_prob = ml_pred.get('alert_prob_pct') if ml_pred else None
+                wet_boost = (local_api or 0.0) >= 85.0
                 if (cat == 'danger'
                         or (horizon > 0 and _crosses('danger'))
-                        or (cat == 'warning' and ((slope is not None and slope >= 0.12) or (horizon > 0 and rain_h_val >= 20.0)))):
+                        or (cat == 'warning' and ((slope is not None and slope >= 0.12) or (local_1h or 0.0) >= 20.0))):
                     risk = 'Critical'
                 elif (cat == 'warning'
                         or (horizon > 0 and _crosses('warning'))
-                        or (cat == 'alert' and ((slope is not None and slope >= 0.05) or (horizon > 0 and rain_h_val >= 12.0)))
-                        or (margin is not None and margin >= 0.85 and horizon > 0 and rain_h_val >= 18.0)):
+                        or (cat == 'alert' and ((slope is not None and slope >= 0.05) or (local_1h or 0.0) >= 12.0 or local_3h >= 25.0))
+                        or (margin is not None and margin >= 0.85 and horizon > 0 and ((local_1h or 0.0) >= 15.0 or (wet_boost and local_3h >= 20.0)))):
                     risk = 'High'
                 elif (cat == 'alert'
                         or (horizon > 0 and _crosses('alert'))
-                        or (slope is not None and slope >= 0.08 and (rain_h_val >= 6.0 or dist_hour_max >= 10.0))
-                        or (margin is not None and margin >= 0.72 and horizon > 0 and rain_h_val >= 12.0)):
+                        or (ml_prob is not None and ml_prob >= 65.0 and horizon > 0)
+                        or (slope is not None and slope >= 0.08 and ((local_1h or 0.0) >= 8.0 or local_3h >= 15.0))
+                        or (margin is not None and margin >= 0.72 and horizon > 0 and ((local_1h or 0.0) >= 12.0 or local_3h >= 22.0))):
                     risk = 'Elevated'
                 else:
                     risk = 'Low'
 
-                next_thresh, eta_hrs = _next_threshold_eta(level, thresholds, slope)
+                next_thresh, eta_hrs = _next_threshold_eta(level, thresholds, eff_slope if eff_slope > 0 else slope)
                 if cat in ('alert', 'warning', 'danger'):
                     eta_text = f'Currently at {cat.title()}' + (f' · {next_thresh.title()} in ~{eta_hrs}h' if next_thresh and eta_hrs else '')
                 elif next_thresh and eta_hrs:
@@ -402,11 +655,43 @@ class FloodForecaster:
                 if slope is None:
                     trend_text = 'Insufficient 3h samples'
                 elif slope >= 0.02:
-                    trend_text = f'Rising +{slope:.2f} m/hr'
+                    accel_note = ' · accelerating' if accel >= 0.05 else ''
+                    trend_text = f'Rising +{slope:.2f} m/hr{accel_note}'
                 elif slope <= -0.02:
                     trend_text = f'Falling {slope:.2f} m/hr'
                 else:
                     trend_text = f'Steady ({slope:+.2f} m/hr)'
+
+                if cat in ('alert', 'warning', 'danger'):
+                    mfd_text = 'Confirmed (stayed high for 2+ readings)' if mfd_ok else ('1 reading so far (monitoring)' if mfd_ok is False else 'Confirmed by latest JPS feed')
+                else:
+                    mfd_text = 'Normal (below Alert)'
+
+            local_rain_text = (
+                f"{local_1h:.1f} mm/h · {local_today:.1f} mm today (nearest {local_rain['nearest_km']} km)"
+                if local_rain else f"{dist_hour_max:.1f} mm/h · {dist_today_max:.1f} mm today (district max)"
+            )
+            catchment_note = (
+                'Coastal / tidal area — water can rise during high tide even with little rain'
+                if coastal else 'Inland river area'
+            )
+
+            flash_prob, flash_text = _compute_flash_flood_prob(
+                local_1h, local_3h, slope_1h, slope_3h, accel, local_api, s_norm, horizon
+            )
+            spread_km = _hydraulic_spread_km(risk, proj_level, thresholds, slope, coastal, flash_prob)
+            river_angle = (
+                _nearest_river_angle(rec['coordinates'][0], rec['coordinates'][1], self.river_segments)
+                if rec['coordinates'] else None
+            )
+            dem_elev = (
+                self.dem.elevation_at(rec['coordinates'][0], rec['coordinates'][1])
+                if (self.dem.ready and rec['coordinates']) else None
+            )
+            excess_m = (
+                max(0.0, proj_level - thresholds['alert'])
+                if (thresholds.get('alert') is not None and proj_level is not None) else max(0.0, (slope or 0.0) * max(1, horizon) * 0.5)
+            )
 
             item = {
                 'station_code': rec['station_code'],
@@ -418,15 +703,30 @@ class FloodForecaster:
                 'risk_rank': RISK_ORDER[risk],
                 'current_category': 'normal' if spike else cat,
                 'sensor_spike': spike,
+                'mfd_text': mfd_text,
                 'water_level_m': round(level, 2),
                 'projected_level_m': proj_level,
+                's_norm_pct': round(max(0.0, s_norm) * 100.0) if s_norm is not None else None,
                 'slope_m_hr': slope,
+                'accel_m_hr': accel,
                 'trend_text': trend_text,
                 'eta_text': eta_text,
                 'next_threshold': next_thresh,
                 'eta_hours': eta_hrs,
                 'thresholds_m': thresholds,
-                'forecast_rain_mm': rain_h,
+                'rain_3h_mm': local_3h,
+                'local_rain_text': local_rain_text,
+                'flash_flood_prob_pct': flash_prob,
+                'flash_flood_text': flash_text,
+                'spread_km': spread_km,
+                'excess_m': round(excess_m, 2),
+                'dem_elev_m': dem_elev,
+                'river_angle': river_angle,
+                'api_7d_mm': local_api,
+                'api_text': _api_wetness_label(local_api),
+                'coastal': coastal,
+                'catchment_note': catchment_note,
+                'ml_pred': ml_pred,
                 'district_today_max_mm': round(dist_today_max, 1),
                 'observed_at_myt': rec['observed_at_myt'].strftime('%d %b %Y, %H:%M MYT') if rec['observed_at_myt'] else 'Unknown',
             }
@@ -445,33 +745,35 @@ class FloodForecaster:
                 seen_coords.append(coords)
             dedup_stations.append(st)
 
-        # 4. Aggregate district-level flood risk across all 11 districts.
+        # 5. Aggregate district-level flood risk across all 11 districts (pure JPS telemetry).
         districts_out = []
         for dist in DISTRICT_CENTERS:
             dist_stations = stations_by_district.get(dist, [])
-            rain_h = forecast_rain_by_district.get(dist)
-            rain_h_val = rain_h if rain_h is not None else 0.0
+            rain_3h = rain_3h_by_district.get(dist, 0.0)
             today_vals = rain_today_by_district.get(dist, [])
             today_max = round(max(today_vals), 1) if today_vals else 0.0
             today_avg = round(sum(today_vals) / len(today_vals), 1) if today_vals else 0.0
             hour_max = round(max(rain_hour_by_district.get(dist, [0.0])), 1)
+            api_vals = api_by_district.get(dist, [])
+            api_avg = round(sum(api_vals) / len(api_vals), 1) if api_vals else None
 
             top_station = max(dist_stations, key=lambda s: (s['risk_rank'], s['slope_m_hr'] or -9.0)) if dist_stations else None
             fastest_rising = max(
-                (s for s in dist_stations if (s['slope_m_hr'] or 0.0) >= 0.03),
+                (s for s in dist_stations if (s['slope_m_hr'] or 0.0) >= RISING_WATCH_NEAR_ALERT_SLOPE),
                 key=lambda s: s['slope_m_hr'],
                 default=None,
             )
             station_risk = top_station['risk_level'] if top_station else 'Low'
 
-            # Urban flash-flood rain override for predicted heavy rain + wet ground.
+            # Urban flash-flood rain override aligned with Public InfoBanjir / JPS Selangor hourly intensity scale
+            # (Light 1-10, Moderate 11-30, Heavy 31-60, Very Heavy >60 mm/h; thunderstorm watch >20 mm/h).
             rain_risk = 'Low'
-            if horizon > 0:
-                if rain_h_val >= 35.0 or (rain_h_val >= 25.0 and today_max >= 40.0):
-                    rain_risk = 'High'
-                elif rain_h_val >= 18.0 or (rain_h_val >= 12.0 and today_max >= 30.0) or (hour_max >= 20.0 and rain_h_val >= 8.0):
-                    rain_risk = 'Elevated'
-            elif hour_max >= 25.0:
+            wet_ground = (api_avg or 0.0) >= 75.0 or today_max >= 35.0
+            if hour_max > 60.0 or (hour_max >= 45.0 and wet_ground):
+                rain_risk = 'Critical'
+            elif hour_max >= 31.0 or (hour_max >= 20.0 and wet_ground) or rain_3h >= 60.0:
+                rain_risk = 'High'
+            elif hour_max >= 20.0 or (hour_max >= 11.0 and wet_ground) or rain_3h >= 30.0:
                 rain_risk = 'Elevated'
 
             risk = station_risk if RISK_ORDER[station_risk] >= RISK_ORDER[rain_risk] else rain_risk
@@ -490,12 +792,21 @@ class FloodForecaster:
                 drivers.append(f"{active_counts['alert']} gauge(s) at Alert")
             if fastest_rising:
                 drivers.append(f"{fastest_rising['station_name']} rising +{fastest_rising['slope_m_hr']:.2f} m/hr")
-            if rain_h is not None and rain_h >= 5.0:
-                drivers.append(f"{rain_h:.1f} mm rain forecast ({horizon_label(horizon)})")
+            if hour_max >= 10.0:
+                drivers.append(f"{hour_max:.1f} mm/hr peak JPS rain")
+            if rain_3h >= 10.0:
+                drivers.append(f"{rain_3h:.1f} mm observed over past 3h")
+            if api_avg is not None and api_avg >= 60.0:
+                drivers.append(f"wet catchment (7d API {api_avg:.0f} mm)")
             if today_max >= 25.0:
                 drivers.append(f"up to {today_max:.1f} mm fallen today")
             if not drivers:
-                drivers.append('River gauges normal and light/no heavy rain forecast')
+                drivers.append('River gauges normal and no heavy JPS rainfall observed')
+
+            max_ml_prob = max(
+                (s['ml_pred']['alert_prob_pct'] for s in dist_stations if s.get('ml_pred') and s['ml_pred'].get('alert_prob_pct') is not None),
+                default=None,
+            )
 
             districts_out.append({
                 'district': dist.title(),
@@ -507,21 +818,35 @@ class FloodForecaster:
                 'monitored_water_gauges': len(dist_stations),
                 'top_station': top_station,
                 'fastest_rising': fastest_rising,
-                'forecast_rain_mm': rain_h,
+                'rain_3h_mm': rain_3h,
                 'today_rain_max_mm': today_max,
                 'today_rain_avg_mm': today_avg,
                 'hour_rain_max_mm': hour_max,
+                'api_7d_avg_mm': api_avg,
+                'api_text': _api_wetness_label(api_avg),
+                'max_ml_alert_prob_pct': max_ml_prob,
             })
 
-        districts_out.sort(key=lambda d: (d['risk_rank'], d['forecast_rain_mm'] or 0.0, d['today_rain_max_mm']), reverse=True)
+        districts_out.sort(key=lambda d: (d['risk_rank'], d['hour_rain_max_mm'], d['today_rain_max_mm']), reverse=True)
+        heavy_rain_hotspots = sorted(
+            (
+                rp for rp in rain_points
+                if (rp.get('rain_1h') or 0.0) >= 20.0
+                or ((rp.get('rain_1h') or 0.0) >= 15.0 and (rp.get('api_7d') or 0.0) >= 75.0)
+            ),
+            key=lambda rp: rp.get('rain_1h') or 0.0,
+            reverse=True,
+        )[:12]
         return {
             'horizon_hours': horizon,
             'horizon_label': horizon_label(horizon),
             'updated_myt': now_myt.strftime('%d %b %Y, %H:%M MYT'),
-            'weather_fetched_at': weather.get('fetched_at'),
+            'ml_model_trained_at': (self.ml.artifact or {}).get('trained_at_myt'),
             'disclaimer': DISCLAIMER,
             'districts': districts_out,
             'stations': dedup_stations,
+            'heavy_rain_hotspots': heavy_rain_hotspots,
+            'rain_points': rain_points,
         }
 
     def compute(self, horizon=3):
@@ -536,81 +861,683 @@ class FloodForecaster:
             self._computed_at[h] = time.monotonic()
         return result
 
-    def districts_geojson(self, horizon=3):
-        data = self.compute(horizon)
-        h = data['horizon_hours']
-        features = []
-        for item in data['districts']:
-            geom = self.geometries.get(item['district_key'])
-            if not geom:
-                continue
-            style = RISK_STYLES[item['risk_level']]
-            ac = item['active_gauges']
-            alerts_summary = (
-                f"{ac['danger']} Danger · {ac['warning']} Warning · {ac['alert']} Alert"
-                if any(ac.values()) else f"0 active alerts ({item['monitored_water_gauges']} live gauges normal)"
-            )
-            rising = item['fastest_rising']
-            rising_text = f"{rising['station_name']} (+{rising['slope_m_hr']:.2f} m/hr)" if rising else 'None rising rapidly'
-            rain_label = f"{item['forecast_rain_mm']:.1f} mm (Open-Meteo)" if item['forecast_rain_mm'] is not None else 'Unavailable'
-            props = {
-                'Location': f"{item['district']} · Flood Risk Forecast",
-                'District': item['district'],
-                'Outlook horizon': data['horizon_label'],
-                'Risk level': f"{item['risk_level']} (Experimental)",
-                'Risk drivers': item['drivers'],
-                'Active JPS river alerts': alerts_summary,
-                'Fastest rising gauge': rising_text,
-                'Forecast rain': rain_label,
-                'Today rainfall (max / avg)': f"{item['today_rain_max_mm']:.1f} mm / {item['today_rain_avg_mm']:.1f} mm",
-                'Updated (MYT)': data['updated_myt'],
-                'Disclaimer': data['disclaimer'],
-                'fill': style['fill'],
-                'fill-opacity': style['fill-opacity'],
-                'stroke': style['stroke'],
-                'stroke-opacity': style['stroke-opacity'],
-                'stroke-width': style['stroke-width'],
-            }
-            features.append({
-                'type': 'Feature',
-                'id': 'forecast-dist-' + hashlib.sha256(item['district_key'].encode()).hexdigest()[:12],
-                'geometry': geom,
-                'properties': props,
+    def _demo_storm_stations(self, horizon, now_myt):
+        """Read-only simulated Klang Valley storm across 4 iconic Selangor/KL gauges (uses real 30m DEM!)."""
+        h = normalize_horizon(horizon)
+        specs = [
+            {
+                'code': 'DEMO-SRIMUDA',
+                'name': 'TAMAN SRI MUDA (SIMULATED DEMO)',
+                'district': 'Klang',
+                'coords': [101.5390, 3.0255],
+                'coastal': True,
+                'thresholds': {'normal': 2.0, 'alert': 3.5, 'warning': 4.2, 'danger': 4.8},
+                # (level, proj, risk, slope, rain_1h, rain_3h, api_7d, ml_prob)
+                'by_h': {
+                    0: (3.65, 3.65, 'Elevated', 0.34, 34.0, 52.0, 96.0, None),
+                    1: (3.65, 4.28, 'High',     0.38, 38.0, 64.0, 98.0, 91.5),
+                    3: (3.65, 5.15, 'Critical', 0.44, 46.0, 88.0, 108.0, 98.2),
+                    6: (3.65, 4.42, 'High',     0.22, 18.0, 72.0, 104.0, 76.4),
+                },
+            },
+            {
+                'code': 'DEMO-KL-JAMEK',
+                'name': 'SG. KLANG @ MASJID JAMEK (SIMULATED DEMO)',
+                'district': 'Kuala Lumpur',
+                'coords': [101.6960, 3.1489],
+                'coastal': False,
+                'thresholds': {'normal': 28.0, 'alert': 30.0, 'warning': 31.0, 'danger': 32.0},
+                'by_h': {
+                    0: (29.40, 29.40, 'Low',      0.24, 28.0, 42.0, 78.0, None),
+                    1: (29.40, 30.25, 'Elevated', 0.30, 32.0, 54.0, 82.0, 74.0),
+                    3: (29.40, 31.45, 'High',     0.36, 38.0, 74.0, 92.0, 89.6),
+                    6: (29.40, 30.30, 'Elevated', 0.14, 12.0, 58.0, 88.0, 54.2),
+                },
+            },
+            {
+                'code': 'DEMO-KAJANG',
+                'name': 'PEKAN KAJANG (SIMULATED DEMO)',
+                'district': 'Hulu Langat',
+                'coords': [101.7855, 2.9927],
+                'coastal': False,
+                'thresholds': {'normal': 22.8, 'alert': 24.4, 'warning': 25.0, 'danger': 25.8},
+                'by_h': {
+                    0: (24.55, 24.55, 'Elevated', 0.28, 26.0, 46.0, 92.0, None),
+                    1: (24.55, 25.15, 'High',     0.32, 34.0, 60.0, 96.0, 88.4),
+                    3: (24.55, 26.05, 'Critical', 0.38, 42.0, 82.0, 105.0, 96.5),
+                    6: (24.55, 25.10, 'High',     0.18, 14.0, 66.0, 100.0, 68.0),
+                },
+            },
+            {
+                'code': 'DEMO-SERENDAH',
+                'name': 'SERENDAH (SIMULATED DEMO)',
+                'district': 'Hulu Selangor',
+                'coords': [101.6061, 3.3647],
+                'coastal': False,
+                'thresholds': {'normal': 34.2, 'alert': 35.8, 'warning': 36.1, 'danger': 36.4},
+                'by_h': {
+                    0: (35.30, 35.30, 'Low',      0.18, 20.0, 32.0, 68.0, None),
+                    1: (35.30, 35.88, 'Elevated', 0.24, 26.0, 44.0, 74.0, 69.5),
+                    3: (35.30, 36.28, 'High',     0.28, 30.0, 58.0, 84.0, 85.0),
+                    6: (35.30, 35.55, 'Low',      0.08,  8.0, 40.0, 78.0, 34.0),
+                },
+            },
+        ]
+        demo_out = []
+        for sp in specs:
+            lvl, proj, risk, slope, r1, r3, api7, ml_p = sp['by_h'][h]
+            th = sp['thresholds']
+            s_norm = _normalized_stage_nd(lvl, th)
+            fp, fp_text = _compute_flash_flood_prob(r1, r3, slope, slope * 0.85, 0.08, api7, s_norm, h)
+            spread_km = _hydraulic_spread_km(risk, proj, th, slope, sp['coastal'], fp)
+            lon, lat = sp['coords']
+            river_angle = _nearest_river_angle(lon, lat, self.river_segments)
+            dem_elev = self.dem.elevation_at(lon, lat) if self.dem.ready else None
+            excess_m = max(0.0, proj - th['alert'])
+            next_th, eta_h = _next_threshold_eta(lvl, th, slope)
+            eta_txt = f"{next_th.title()} in ~{eta_h} hrs (simulated)" if (next_th and eta_h) else 'Simulated storm peak'
+            demo_out.append({
+                'station_code': sp['code'],
+                'station_name': sp['name'],
+                'district': sp['district'],
+                'district_key': sp['district'].upper(),
+                'coordinates': sp['coords'],
+                'risk_level': risk,
+                'risk_rank': RISK_ORDER[risk],
+                'current_category': 'alert' if lvl >= th['alert'] else 'normal',
+                'sensor_spike': None,
+                'mfd_text': 'Simulated demo (not a live JPS alert)',
+                'water_level_m': round(lvl, 2),
+                'projected_level_m': round(proj, 2),
+                's_norm_pct': round(max(0.0, s_norm) * 100.0) if s_norm is not None else None,
+                'slope_m_hr': slope,
+                'accel_m_hr': 0.08,
+                'trend_text': f'Rising +{slope:.2f} m/hr · accelerating',
+                'eta_text': eta_txt,
+                'next_threshold': next_th,
+                'eta_hours': eta_h,
+                'thresholds_m': th,
+                'rain_3h_mm': r3,
+                'local_rain_text': f'{r1:.1f} mm/h · {r3 + 12.0:.1f} mm today (simulated storm)',
+                'flash_flood_prob_pct': fp,
+                'flash_flood_text': fp_text,
+                'spread_km': spread_km,
+                'excess_m': round(excess_m, 2),
+                'dem_elev_m': dem_elev,
+                'river_angle': river_angle,
+                'api_7d_mm': api7,
+                'api_text': _api_wetness_label(api7),
+                'coastal': sp['coastal'],
+                'catchment_note': 'Simulated monsoon storm on real 30m ESA Copernicus DEM terrain',
+                'ml_pred': {'alert_prob_pct': ml_p} if ml_p is not None else None,
+                'district_today_max_mm': r3 + 12.0,
+                'observed_at_myt': now_myt.strftime('%d %b %Y, %H:%M MYT') + ' (DEMO)',
             })
+        return demo_out
+
+    def districts_geojson(self, horizon=3, demo=False):
+        """Emit 30m Copernicus DEM terrain-following flood gradients (with smooth Gaussian fallback)."""
+        data = self.compute(horizon)
+        features = []
+
+        # Draw lower-risk halos first so High / Critical hotspots glow cleanly on top.
+        notable = [
+            st for st in data['stations']
+            if st['coordinates'] and not st.get('sensor_spike')
+            and _is_notable_watch_station(st, include_spikes=False)
+        ]
+        if demo:
+            notable.extend(self._demo_storm_stations(horizon, utc_now().astimezone(MYT)))
+        notable.sort(key=lambda s: (s['risk_rank'], s['spread_km']))
+
+        for st in notable:
+            lon, lat = st['coordinates']
+            ramp = GRADIENT_RAMPS.get(st['risk_level'], GRADIENT_RAMPS['Low'])
+            max_km = st['spread_km']
+            ml = st.get('ml_pred')
+            if ml and ml.get('alert_prob_pct') is not None:
+                ml_text = f"{ml['alert_prob_pct']:.1f}% chance of Alert or higher"
+            elif data['horizon_hours'] == 0:
+                ml_text = 'Select +1h, +3h, or +6h to view'
+            else:
+                ml_text = 'Unavailable (no official JPS limits)'
+
+            dem_res = None
+            if self.dem.ready:
+                dem_res = self.dem.terrain_spread_bands(
+                    lon, lat,
+                    risk_level=st['risk_level'],
+                    excess_m=st.get('excess_m') or 0.0,
+                    max_radius_km=max_km,
+                    coastal=st['coastal'],
+                    river_angle=st.get('river_angle'),
+                )
+            use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('flooded_area_km2') or 0.0) >= 0.06)
+
+            if use_dem:
+                spread_desc = (
+                    f"~{dem_res['flooded_area_km2']:.1f} km² low-lying terrain "
+                    f"(30m ESA Copernicus DEM · river channel ~{dem_res['ground_elev_m']:.1f} m ASL)"
+                )
+            else:
+                align_note = 'aligned along river' if st.get('river_angle') is not None else 'radial spread'
+                elev_note = f" · ground ~{st['dem_elev_m']:.1f} m ASL" if st.get('dem_elev_m') is not None else ''
+                spread_desc = f"~{max_km:.1f} km reach ({align_note}{elev_note})"
+
+            base_props = {
+                'Location': f"{st['station_name']} · {st['district']} (Terrain Risk Zone)",
+                'District': st['district'],
+                'Time outlook': data['horizon_label'],
+                'Risk level': f"{st['risk_level']} (Experimental)",
+                'Estimated spread': spread_desc,
+                'AI Alert chance': ml_text,
+                'Flash flood chance': st['flash_flood_text'],
+                'Current level': f"{st['water_level_m']:.2f} m ({st['trend_text']})",
+                'Predicted level': f"{st['projected_level_m']:.2f} m ({data['horizon_label']})",
+                'Nearby rain (3 closest)': st['local_rain_text'],
+                '7-day ground wetness': st['api_text'],
+                'Area note': st['catchment_note'],
+                'Last updated': st['observed_at_myt'],
+                'Note': data['disclaimer'],
+            }
+
+            if use_dem:
+                for band_idx, _th, rings in dem_res['bands']:
+                    ramp_idx = min(band_idx, len(ramp) - 1)
+                    _frac, color, opacity = ramp[ramp_idx]
+                    geom = (
+                        {'type': 'Polygon', 'coordinates': [rings[0]]}
+                        if len(rings) == 1
+                        else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
+                    )
+                    props = dict(base_props)
+                    props.update({
+                        'fill': color,
+                        'fill-opacity': opacity,
+                        'stroke': color,
+                        'stroke-opacity': 0.0,
+                        'stroke-width': 0,
+                    })
+                    features.append({
+                        'type': 'Feature',
+                        'id': f"dem-{hashlib.sha256(st['station_code'].encode()).hexdigest()[:10]}-b{band_idx}",
+                        'geometry': geom,
+                        'properties': props,
+                    })
+            else:
+                for ring_idx, (frac, color, opacity) in enumerate(ramp):
+                    geom = _gaussian_ellipse_polygon(lon, lat, max_km * frac, st.get('river_angle'))
+                    props = dict(base_props)
+                    props.update({
+                        'fill': color,
+                        'fill-opacity': opacity,
+                        'stroke': color,
+                        'stroke-opacity': 0.0,
+                        'stroke-width': 0,
+                    })
+                    features.append({
+                        'type': 'Feature',
+                        'id': f"grad-{hashlib.sha256(st['station_code'].encode()).hexdigest()[:10]}-r{ring_idx}",
+                        'geometry': geom,
+                        'properties': props,
+                    })
+
+        # Add localized flash-flood terrain contours if live JPS rain gauges record heavy downpours (>=18 mm/hr).
+        # Nearby heavy-rain gauges (within 11 km) are clustered onto ONE shared 30m DEM grid so overlapping
+        # storm cells merge, compound water depth, and couple with nearby live JPS river gauges automatically.
+        hotspots = [rp for rp in (data.get('heavy_rain_hotspots') or []) if rp.get('xy')]
+        if hotspots:
+            live_stations = data.get('stations') or []
+            rank_to_risk = {v: k for k, v in RISK_ORDER.items()}
+            dur_factor = {0: 1.0, 1: 1.25, 3: 1.85, 6: 2.35}.get(data['horizon_hours'], 1.85)
+
+            # Single-linkage spatial clustering (11 km) keeps separate distant storms fast & high-resolution.
+            clusters = []
+            visited_hp = [False] * len(hotspots)
+            for idx_i in range(len(hotspots)):
+                if visited_hp[idx_i]:
+                    continue
+                visited_hp[idx_i] = True
+                queue_hp = [idx_i]
+                cluster = []
+                while queue_hp:
+                    cur = queue_hp.pop()
+                    cluster.append(hotspots[cur])
+                    lo1, la1 = hotspots[cur]['xy']
+                    cos_l = max(0.2, math.cos(math.radians(la1)))
+                    for idx_j in range(len(hotspots)):
+                        if visited_hp[idx_j]:
+                            continue
+                        lo2, la2 = hotspots[idx_j]['xy']
+                        dkm = math.hypot((lo2 - lo1) * 111.32 * cos_l, (la2 - la1) * 110.57)
+                        if dkm <= 11.0:
+                            visited_hp[idx_j] = True
+                            queue_hp.append(idx_j)
+                clusters.append(cluster)
+
+            for cluster in clusters:
+                sources = []
+                peak_rank = RISK_ORDER['Elevated']
+                peak_r1 = 0.0
+                peak_today = 0.0
+                peak_api = 0.0
+                peak_fp = 0
+                peak_fp_text = ''
+                river_notes = []
+
+                for rp in cluster:
+                    lon, lat = rp['xy']
+                    r1 = float(rp.get('rain_1h') or 0.0)
+                    r_today = float(rp.get('rain_today') or 0.0)
+                    api = float(rp.get('api_7d') or 0.0)
+                    peak_r1 = max(peak_r1, r1)
+                    peak_today = max(peak_today, r_today)
+                    peak_api = max(peak_api, api)
+
+                    # Couple with any nearby live JPS river gauge within 4.5 km.
+                    cos_l = max(0.2, math.cos(math.radians(lat)))
+                    river_stress = 0.0
+                    for st in live_stations:
+                        coords = st.get('coordinates')
+                        if not coords:
+                            continue
+                        dkm = math.hypot((coords[0] - lon) * 111.32 * cos_l, (coords[1] - lat) * 110.57)
+                        if dkm < 4.5:
+                            cat_sc = {'danger': 1.0, 'warning': 0.7, 'alert': 0.4, 'normal': 0.0}.get(st.get('current_category'), 0.0)
+                            sl_sc = max(0.0, float(st.get('slope_m_hr') or 0.0)) * 1.2
+                            stress = min(1.2, cat_sc + sl_sc)
+                            if stress > river_stress:
+                                river_stress = stress
+                                if cat_sc > 0 or (st.get('slope_m_hr') or 0.0) >= RISING_WATCH_NEAR_ALERT_SLOPE:
+                                    note = f"{st['station_name']} ({st['current_category']})"
+                                    if note not in river_notes:
+                                        river_notes.append(note)
+
+                    wet_mult = 1.32 if api >= 95.0 else (1.16 if api >= 55.0 else (1.02 if api >= 25.0 else 0.88))
+                    synth_slope = min(0.85, max(0.0, (r1 / 55.0) * 0.40 * wet_mult + 0.18 * river_stress))
+                    s_norm_proxy = min(1.15, 0.22 + (r1 / 75.0) * 0.50 * wet_mult + 0.30 * river_stress)
+                    fp, fp_text = _compute_flash_flood_prob(
+                        r1, round(r1 * dur_factor, 1), synth_slope, synth_slope * 0.85, synth_slope * 0.25, api, s_norm_proxy, horizon
+                    )
+                    if fp > peak_fp:
+                        peak_fp = fp
+                        peak_fp_text = fp_text
+
+                    tier = 'Critical' if (r1 > 60.0 or (r1 >= 45.0 and (api >= 85.0 or river_stress >= 0.4))) else (
+                        'High' if (r1 >= 31.0 or (r1 >= 22.0 and (api >= 75.0 or river_stress >= 0.3))) else 'Elevated'
+                    )
+                    peak_rank = max(peak_rank, RISK_ORDER[tier])
+
+                    dem_elev_rp = self.dem.elevation_at(lon, lat) if self.dem.ready else None
+                    coastal_flat = dem_elev_rp is not None and dem_elev_rp <= 10.0
+                    rain_angle = _nearest_river_angle(lon, lat, self.river_segments)
+                    rain_excess = round(min(2.2, (r1 / 45.0) * 0.85 * wet_mult + 0.45 * river_stress), 2)
+                    storm_km = round(min(5.2, max(1.6, (1.35 + 0.042 * r1) * (1.18 if coastal_flat else 0.92) * (0.9 + 0.04 * min(data['horizon_hours'], 4)))), 1)
+                    sources.append({
+                        'lon': lon,
+                        'lat': lat,
+                        'risk_level': tier,
+                        'excess_m': rain_excess,
+                        'max_radius_km': storm_km,
+                        'coastal': coastal_flat,
+                        'river_angle': rain_angle,
+                    })
+
+                dem_res = self.dem.multi_point_terrain_spread(sources) if self.dem.ready else None
+                merged_basins = (dem_res or {}).get('merged_basins', 0)
+                if merged_basins > 0 and peak_rank < RISK_ORDER['Critical']:
+                    peak_rank += 1
+                overall_tier = rank_to_risk[peak_rank]
+                if merged_basins > 0:
+                    peak_fp = min(99, peak_fp + 6 * merged_basins)
+                    peak_fp_text = f"{peak_fp}% (Compounded — {len(cluster)} heavy rain gauges merging)"
+
+                use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.06)
+                lead = max(cluster, key=lambda r: float(r.get('rain_1h') or 0.0))
+                districts_hit = ', '.join(sorted({r['district'] for r in cluster if r.get('district')})) or lead['district']
+                if len(cluster) == 1:
+                    loc_label = f"{lead['name']} · {lead['district']} (Live Heavy Rain Hotspot)"
+                    area_note = 'Active live JPS rainfall cell (30m DEM downhill runoff)'
+                else:
+                    loc_label = f"{lead['name']} + {len(cluster) - 1} nearby gauge(s) · {districts_hit} (Live Storm Cluster)"
+                    area_note = (
+                        f"Merged runoff across {len(cluster)} live JPS rain gauges"
+                        + (f" ({merged_basins} basin overlap)" if merged_basins else "")
+                    )
+                if river_notes:
+                    area_note += f" · Coupled with {', '.join(river_notes[:2])}"
+
+                if use_dem:
+                    first_spot = (dem_res.get('spots') or [{}])[0]
+                    elev_val = first_spot.get('valley_elev_m') or first_spot.get('ground_elev_m')
+                    elev_part = f" · valley ~{elev_val:.1f} m ASL" if elev_val is not None else ''
+                    spread_txt = f"~{dem_res['total_area_km2']:.1f} km² low-lying runoff zone (30m DEM{elev_part})"
+                else:
+                    spread_txt = f"~{max(s['max_radius_km'] for s in sources):.1f} km rainfall impact zone"
+
+                base_props = {
+                    'Location': loc_label,
+                    'District': districts_hit,
+                    'Time outlook': data['horizon_label'],
+                    'Risk level': f"{overall_tier} · Live Heavy Rain Flash-Flood Watch",
+                    'Estimated spread': spread_txt,
+                    'AI Alert chance': f"Live JPS storm ({len(cluster)} active gauge{'s' if len(cluster) > 1 else ''})",
+                    'Flash flood chance': peak_fp_text,
+                    'Current level': f"Up to {peak_r1:.1f} mm/hr · {_jps_rain_intensity_label(peak_r1)} ({peak_today:.1f} mm today)",
+                    'Predicted level': 'Live surface runoff / flash-flood risk',
+                    'Nearby rain (3 closest)': ', '.join(f"{r['name']} ({float(r.get('rain_1h') or 0.0):.1f} mm/h)" for r in cluster[:3]),
+                    '7-day ground wetness': _api_wetness_label(peak_api),
+                    'Area note': area_note,
+                    'Last updated': data['updated_myt'],
+                    'Note': data['disclaimer'],
+                }
+                ramp = GRADIENT_RAMPS[overall_tier]
+                cluster_key = '|'.join(sorted(r['name'] for r in cluster))
+                if use_dem:
+                    for band_idx, _th, rings in dem_res['bands']:
+                        _frac, color, opacity = ramp[min(band_idx, len(ramp) - 1)]
+                        geom = (
+                            {'type': 'Polygon', 'coordinates': [rings[0]]}
+                            if len(rings) == 1
+                            else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
+                        )
+                        props = dict(base_props)
+                        props.update({
+                            'fill': color,
+                            'fill-opacity': round(opacity * 0.90, 3),
+                            'stroke': color,
+                            'stroke-opacity': 0.0,
+                            'stroke-width': 0,
+                        })
+                        features.append({
+                            'type': 'Feature',
+                            'id': f"rain-dem-{hashlib.sha256(cluster_key.encode()).hexdigest()[:10]}-b{band_idx}",
+                            'geometry': geom,
+                            'properties': props,
+                        })
+                else:
+                    for src in sources:
+                        for ring_idx, (frac, color, opacity) in enumerate(ramp):
+                            geom = _gaussian_ellipse_polygon(src['lon'], src['lat'], src['max_radius_km'] * frac, src['river_angle'])
+                            props = dict(base_props)
+                            props.update({
+                                'fill': color,
+                                'fill-opacity': round(opacity * 0.85, 3),
+                                'stroke': color,
+                                'stroke-opacity': 0.0,
+                                'stroke-width': 0,
+                            })
+                            src_key = f"{cluster_key}-{src['lon']}"
+                            features.append({
+                                'type': 'Feature',
+                                'id': f"rain-grad-{hashlib.sha256(src_key.encode()).hexdigest()[:10]}-r{ring_idx}",
+                                'geometry': geom,
+                                'properties': props,
+                            })
+
         return {'type': 'FeatureCollection', 'features': features}
 
-    def stations_geojson(self, horizon=3):
-        data = self.compute(horizon)
-        h = data['horizon_hours']
+    def simulate_rain(self, lon, lat, extra_rain_mm_hr=45.0, wetness_mode='live', horizon=3):
+        """Backward-compatible single-point wrapper around multi-point interacting rainfall simulator."""
+        return self.simulate_rain_multi(
+            [{'lon': lon, 'lat': lat, 'rain': extra_rain_mm_hr}],
+            wetness_mode=wetness_mode,
+            horizon=horizon,
+        )
+
+    def simulate_rain_multi(self, spots, wetness_mode='live', horizon=3):
+        """Read-only multi-point rainfall simulator combining live JPS rain, 7d API, live rivers, and 30m DEM.
+
+        Routes hillside rainfall downhill (D8) into real valleys, couples with nearby live JPS river gauges,
+        and merges/compounds overlapping storm basins on one shared 30m Copernicus DEM grid.
+        """
+        h = normalize_horizon(horizon)
+        cleaned_spots = []
+        for sp in (spots or [])[:12]:
+            try:
+                lo = float(sp['lon'])
+                la = float(sp['lat'])
+                rn = max(0.0, min(150.0, float(sp.get('rain', 45.0))))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if 100.70 <= lo <= 102.05 and 2.50 <= la <= 3.96:
+                cleaned_spots.append({'lon': lo, 'lat': la, 'rain': rn})
+        if not cleaned_spots:
+            return {'error': 'No valid Selangor coordinates provided.', 'geojson': {'type': 'FeatureCollection', 'features': []}}
+
+        data = self.compute(h)
+        rain_points = data.get('rain_points') or []
+        live_stations = data.get('stations') or []
+        wet_presets = {'dry': 10.0, 'moist': 38.0, 'wet': 78.0, 'saturated': 125.0}
+        mode = str(wetness_mode or 'live').strip().lower()
+        dur_factor = {0: 1.0, 1: 1.25, 3: 1.85, 6: 2.35}.get(h, 1.85)
+
+        sources = []
+        spot_meta = []
+        for idx, sp in enumerate(cleaned_spots, 1):
+            lon, lat, extra = sp['lon'], sp['lat'], sp['rain']
+            local = idw_nearest_rain([lon, lat], rain_points, k=3, max_km=20.0)
+            live_1h = float(local['rain_1h']) if (local and local.get('rain_1h') is not None) else 0.0
+            live_today = float(local['rain_today']) if (local and local.get('rain_today') is not None) else 0.0
+            live_api = float(local['api_7d']) if (local and local.get('api_7d') is not None) else 15.0
+            effective_api = wet_presets[mode] if mode in wet_presets else live_api
+
+            # Check nearby live JPS river gauges within 4.5 km so simulated rain interacts with real river state!
+            cos_lat = max(0.2, math.cos(math.radians(lat)))
+            river_stress = 0.0
+            river_note = None
+            best_riv_km = 4.5
+            for st in live_stations:
+                coords = st.get('coordinates')
+                if not coords:
+                    continue
+                dkm = math.hypot((coords[0] - lon) * 111.32 * cos_lat, (coords[1] - lat) * 110.57)
+                if dkm < best_riv_km:
+                    cat_score = {'danger': 1.0, 'warning': 0.7, 'alert': 0.4, 'normal': 0.0}.get(st.get('current_category'), 0.0)
+                    slope_score = max(0.0, float(st.get('slope_m_hr') or 0.0)) * 1.2
+                    stress = cat_score + slope_score
+                    if stress > river_stress or river_note is None:
+                        best_riv_km = dkm
+                        river_stress = max(river_stress, min(1.2, stress))
+                        if cat_score > 0 or (st.get('slope_m_hr') or 0.0) >= 0.05:
+                            river_note = f"{st['station_name']} ({st['current_category']}, {dkm:.1f} km)"
+
+            total_1h = round(live_1h + extra, 1)
+            total_3h = round(total_1h * dur_factor, 1)
+            wet_mult = 1.32 if effective_api >= 95.0 else (1.16 if effective_api >= 55.0 else (1.02 if effective_api >= 25.0 else 0.88))
+
+            synth_slope = min(0.85, max(0.0, (total_1h / 55.0) * 0.40 * wet_mult + 0.18 * river_stress))
+            s_norm_proxy = min(1.15, 0.22 + (total_1h / 75.0) * 0.50 * wet_mult + 0.30 * river_stress)
+            fp, fp_text = _compute_flash_flood_prob(
+                total_1h, total_3h, synth_slope, synth_slope * 0.85, synth_slope * 0.25, effective_api, s_norm_proxy, h
+            )
+
+            if total_1h > 60.0 or (total_1h >= 45.0 and (effective_api >= 85.0 or river_stress >= 0.4)):
+                risk = 'Critical'
+            elif total_1h >= 31.0 or (total_1h >= 22.0 and (effective_api >= 75.0 or river_stress >= 0.3)):
+                risk = 'High'
+            elif total_1h >= 11.0:
+                risk = 'Elevated'
+            else:
+                risk = 'Low'
+
+            elev_m = self.dem.elevation_at(lon, lat) if self.dem.ready else None
+            coastal_flat = elev_m is not None and elev_m <= 10.0
+            rain_angle = _nearest_river_angle(lon, lat, self.river_segments)
+            excess_m = round(min(2.2, (total_1h / 45.0) * 0.85 * wet_mult + 0.45 * river_stress), 2)
+            max_km = round(min(5.2, max(1.3, (1.35 + 0.042 * total_1h) * (1.18 if coastal_flat else 0.92) * (0.9 + 0.04 * min(h, 4)))), 1)
+
+            sources.append({
+                'lon': lon,
+                'lat': lat,
+                'risk_level': risk,
+                'excess_m': excess_m,
+                'max_radius_km': max_km,
+                'coastal': coastal_flat,
+                'river_angle': rain_angle,
+            })
+            spot_meta.append({
+                'index': idx,
+                'lon': round(lon, 5),
+                'lat': round(lat, 5),
+                'risk_level': risk,
+                'live_rain_1h_mm': round(live_1h, 1),
+                'live_rain_today_mm': round(live_today, 1),
+                'extra_rain_mm_hr': round(extra, 1),
+                'total_rain_1h_mm': total_1h,
+                'live_api_text': _api_wetness_label(live_api),
+                'effective_api_text': _api_wetness_label(effective_api),
+                'flash_flood_prob_pct': fp,
+                'flash_flood_text': fp_text,
+                'nearby_river_interaction': river_note,
+                'ground_elev_m': round(elev_m, 1) if elev_m is not None else None,
+            })
+
+        # Pick peak risk tier across all interacting points (boosted if multiple basins merge!).
+        peak_rank = max(RISK_ORDER[m['risk_level']] for m in spot_meta)
+        dem_res = self.dem.multi_point_terrain_spread(sources) if self.dem.ready else None
+        merged_basins = (dem_res or {}).get('merged_basins', 0)
+        if merged_basins > 0 and peak_rank < RISK_ORDER['Critical']:
+            peak_rank += 1
+        rank_to_risk = {v: k for k, v in RISK_ORDER.items()}
+        overall_risk = rank_to_risk[peak_rank]
+        peak_fp = min(99, max(m['flash_flood_prob_pct'] for m in spot_meta) + (6 * merged_basins))
+
+        use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.06)
+        ramp = GRADIENT_RAMPS[overall_risk]
         features = []
-        for st in data['stations']:
+
+        if use_dem:
+            for band_idx, _th, rings in dem_res['bands']:
+                _frac, color, opacity = ramp[min(band_idx, len(ramp) - 1)]
+                geom = (
+                    {'type': 'Polygon', 'coordinates': [rings[0]]}
+                    if len(rings) == 1
+                    else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
+                )
+                features.append({
+                    'type': 'Feature',
+                    'geometry': geom,
+                    'properties': {'kind': 'flood', 'fill': color, 'fill_opacity': opacity, 'band': band_idx},
+                })
+            # Include D8 downhill runoff paths (dashed cyan lines showing water draining off hills into valleys).
+            for fpath in dem_res.get('flow_paths') or []:
+                features.append({
+                    'type': 'Feature',
+                    'geometry': {'type': 'LineString', 'coordinates': fpath},
+                    'properties': {'kind': 'flow'},
+                })
+            for meta, sr in zip(spot_meta, dem_res.get('spots') or []):
+                meta['valley_elev_m'] = sr['valley_elev_m']
+                meta['spot_area_km2'] = sr['area_km2']
+                meta['drained_downhill'] = sr['drained_downhill']
+        else:
+            for src in sources:
+                for ring_idx, (frac, color, opacity) in enumerate(GRADIENT_RAMPS[src['risk_level']]):
+                    features.append({
+                        'type': 'Feature',
+                        'geometry': _gaussian_ellipse_polygon(src['lon'], src['lat'], src['max_radius_km'] * frac, src['river_angle']),
+                        'properties': {'kind': 'flood', 'fill': color, 'fill_opacity': opacity, 'band': ring_idx},
+                    })
+
+        # Add numbered drop pins for every placed spot.
+        for meta in spot_meta:
+            pin_style = RISK_STYLES[meta['risk_level']]
+            features.append({
+                'type': 'Feature',
+                'geometry': {'type': 'Point', 'coordinates': [meta['lon'], meta['lat']]},
+                'properties': {
+                    'kind': 'center',
+                    'label': str(meta['index']),
+                    'color': pin_style['pin'],
+                    'stroke': '#ffffff',
+                },
+            })
+
+        total_area = dem_res['total_area_km2'] if use_dem else round(sum(math.pi * (s['max_radius_km'] * 0.45) ** 2 for s in sources), 2)
+        first = spot_meta[0]
+        river_interactions = [m['nearby_river_interaction'] for m in spot_meta if m.get('nearby_river_interaction')]
+        downhill_count = sum(1 for m in spot_meta if m.get('drained_downhill'))
+
+        return {
+            'summary': {
+                'spot_count': len(spot_meta),
+                'horizon_label': horizon_label(h),
+                'risk_level': overall_risk,
+                'flash_flood_prob_pct': peak_fp,
+                'flooded_area_km2': total_area,
+                'max_depth_m': (dem_res or {}).get('max_depth_m'),
+                'merged_basins': merged_basins,
+                'downhill_routed_spots': downhill_count,
+                'river_interactions': river_interactions,
+                'terrain_dem_used': use_dem,
+                'wetness_mode': mode,
+                # Backward-compatible fields from first/latest spot
+                'lon': first['lon'],
+                'lat': first['lat'],
+                'ground_elev_m': first['ground_elev_m'],
+                'valley_elev_m': first.get('valley_elev_m'),
+                'live_rain_1h_mm': first['live_rain_1h_mm'],
+                'extra_rain_mm_hr': first['extra_rain_mm_hr'],
+                'total_rain_1h_mm': first['total_rain_1h_mm'],
+                'live_api_text': first['live_api_text'],
+                'effective_api_text': first['effective_api_text'],
+                'spots': spot_meta,
+            },
+            'geojson': {'type': 'FeatureCollection', 'features': features},
+        }
+
+    def stations_geojson(self, horizon=3, demo=False):
+        data = self.compute(horizon)
+        features = []
+        pool = list(data['stations'])
+        if demo:
+            pool.extend(self._demo_storm_stations(horizon, utc_now().astimezone(MYT)))
+        for st in pool:
             if not st['coordinates']:
                 continue
-            is_notable = st['risk_rank'] >= 1 or (st['slope_m_hr'] is not None and st['slope_m_hr'] >= 0.05) or bool(st.get('sensor_spike'))
-            if not is_notable:
+            if not _is_notable_watch_station(st, include_spikes=True):
                 continue
             style = RISK_STYLES[st['risk_level']]
             th = st['thresholds_m']
             th_parts = [f"{k.title()} {th[k]:.2f}m" for k in ('alert', 'warning', 'danger') if th.get(k) is not None]
-            rain_label = f"{st['forecast_rain_mm']:.1f} mm (Open-Meteo)" if st['forecast_rain_mm'] is not None else 'Unavailable'
             risk_label = (
                 'Low (Unconfirmed sensor jump)' if st.get('sensor_spike')
                 else f"{st['risk_level']} (Experimental)"
             )
+            ml = st.get('ml_pred')
+            if ml and ml.get('alert_prob_pct') is not None:
+                ml_text = f"{ml['alert_prob_pct']:.1f}% chance of Alert or higher"
+            elif data['horizon_hours'] == 0:
+                ml_text = 'Select +1h, +3h, or +6h to view'
+            else:
+                ml_text = 'Unavailable (no official JPS limits for this gauge)'
+            stage_text = f"{st['water_level_m']:.2f} m ({st['trend_text']})"
+            if st.get('s_norm_pct') is not None:
+                stage_text += f" · {st['s_norm_pct']}% to Danger"
             props = {
                 'Location': f"{st['station_name']} · {st['district']}",
                 'Station code': st['station_code'],
                 'District': st['district'],
-                'Outlook horizon': data['horizon_label'],
+                'Time outlook': data['horizon_label'],
                 'Risk level': risk_label,
-                'Current level': f"{st['water_level_m']:.2f} m ({st['trend_text']})",
-                'Projected level': f"{st['projected_level_m']:.2f} m ({data['horizon_label']})",
-                'Est. threshold ETA': st['eta_text'],
-                'Forecast rain': rain_label,
-                'Today rainfall (district max)': f"{st['district_today_max_mm']:.1f} mm",
-                'Thresholds': ' · '.join(th_parts) if th_parts else 'Not published',
-                'Observed (MYT)': st['observed_at_myt'],
-                'Disclaimer': data['disclaimer'],
+                'Reading check': st['mfd_text'],
+                'AI Alert chance': ml_text,
+                'Flash flood chance': st['flash_flood_text'],
+                'Estimated spread': (
+                    f"~{st['spread_km']:.1f} km max reach (30m DEM · ground ~{st['dem_elev_m']:.1f} m ASL)"
+                    if st.get('dem_elev_m') is not None else f"~{st['spread_km']:.1f} km radius"
+                ),
+                'Current level': stage_text,
+                'Predicted level': f"{st['projected_level_m']:.2f} m ({data['horizon_label']})",
+                'Time to next limit': st['eta_text'],
+                'Nearby rain (3 closest)': st['local_rain_text'],
+                'Past 3h area rain': f"{st['rain_3h_mm']:.1f} mm (JPS)",
+                '7-day ground wetness': st['api_text'],
+                'Area note': st['catchment_note'],
+                'Official JPS limits': ' · '.join(th_parts) if th_parts else 'Not published',
+                'Last updated': st['observed_at_myt'],
+                'Note': data['disclaimer'],
                 'marker-color': style['pin'],
                 'fill': style['pin'],
                 'stroke': style['pin-stroke'],
@@ -630,13 +1557,14 @@ class FloodForecaster:
         stations = [
             s for s in data['stations']
             if (not target or s['district_key'] == target)
-            and (s['risk_rank'] >= 1 or (s['slope_m_hr'] is not None and s['slope_m_hr'] >= 0.04))
+            and _is_notable_watch_station(s, include_spikes=True)
         ][:12]
         district_token = target.replace(' ', '_') if target else 'ALL'
         return {
             'horizon_hours': data['horizon_hours'],
             'horizon_label': data['horizon_label'],
             'updated_myt': data['updated_myt'],
+            'ml_model_trained_at': data.get('ml_model_trained_at'),
             'disclaimer': data['disclaimer'],
             'districts': [
                 {
@@ -644,8 +1572,11 @@ class FloodForecaster:
                     'risk_level': d['risk_level'],
                     'drivers': d['drivers'],
                     'active_gauges': d['active_gauges'],
-                    'forecast_rain_mm': d['forecast_rain_mm'],
+                    'rain_3h_mm': d['rain_3h_mm'],
+                    'hour_rain_max_mm': d['hour_rain_max_mm'],
                     'today_rain_max_mm': d['today_rain_max_mm'],
+                    'api_7d_avg_mm': d['api_7d_avg_mm'],
+                    'max_ml_alert_prob_pct': d['max_ml_alert_prob_pct'],
                     'fastest_rising_gauge': (
                         f"{d['fastest_rising']['station_name']} ({d['fastest_rising']['station_code']}, +{d['fastest_rising']['slope_m_hr']:.2f} m/hr)"
                         if d['fastest_rising'] else None
@@ -659,12 +1590,19 @@ class FloodForecaster:
                     'station_name': s['station_name'],
                     'district': s['district'],
                     'risk_level': s['risk_level'],
+                    'mfd_status': s['mfd_text'],
+                    'ml_alert_prob_pct': (s['ml_pred'] or {}).get('alert_prob_pct'),
+                    'flash_flood_prob_pct': s['flash_flood_prob_pct'],
+                    'estimated_spread_km': s['spread_km'],
                     'current_category': s['current_category'],
                     'water_level_m': s['water_level_m'],
                     'projected_level_m': s['projected_level_m'],
                     'trend': s['trend_text'],
                     'eta': s['eta_text'],
-                    'forecast_rain_mm': s['forecast_rain_mm'],
+                    'local_rain': s['local_rain_text'],
+                    'api_7d': s['api_text'],
+                    'coastal_zone': s['coastal'],
+                    'rain_3h_mm': s['rain_3h_mm'],
                     'observed_at_myt': s['observed_at_myt'],
                 }
                 for s in stations

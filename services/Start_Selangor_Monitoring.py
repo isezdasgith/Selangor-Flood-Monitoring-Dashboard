@@ -74,7 +74,7 @@ def main():
                 print(f'Full GeoLibre dashboard: {base}/full/', flush=True)
             print(f'Social Media News (X): {x_collector.status}', flush=True)
             print(f'Pothole Monitoring: {pothole_collector.status}', flush=True)
-            print('Flood Risk Forecast (1-6h): Experimental nowcast active (JPS trends + Open-Meteo).', flush=True)
+            print('Flood Risk Forecast (1-6h): Experimental hybrid nowcast active (pure JPS telemetry + pooled ML).', flush=True)
             if not renderer.node:
                 print("Node.js is required for the web viewer's JPS layers. Local GeoLibre can still use the saved feeds.", flush=True)
             print('Keep this window open while collecting. Press Ctrl+C to stop.', flush=True)
