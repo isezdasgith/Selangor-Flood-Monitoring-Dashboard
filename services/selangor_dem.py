@@ -306,6 +306,53 @@ def _trace_mask_polygons(mask_bool, lon0, lat0, step_lon, step_lat, min_cells=3,
     return [r[1] for r in rings[:max_rings]]
 
 
+def _ring_signed_area(ring):
+    s = 0.0
+    for i in range(len(ring) - 1):
+        s += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1]
+    return 0.5 * s
+
+
+def _point_in_ring(pt, ring):
+    x, y = pt[0], pt[1]
+    inside = False
+    n = len(ring) - 1
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[i + 1]
+        if (y1 > y) != (y2 > y):
+            x_int = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+            if x < x_int:
+                inside = not inside
+    return inside
+
+
+def rings_to_geojson_geometry(rings):
+    """Convert _trace_mask_polygons rings into RFC 7946 Polygon/MultiPolygon with dry holes properly cut out."""
+    outers = []
+    holes = []
+    for r in rings:
+        if len(r) < 4:
+            continue
+        area = _ring_signed_area(r)
+        if area < 0:
+            outers.append([list(reversed(r))])
+        elif area > 0:
+            holes.append(list(reversed(r)))
+    if not outers:
+        return None
+    outers.sort(key=lambda poly: abs(_ring_signed_area(poly[0])))
+    for h in holes:
+        pt = h[0]
+        for poly in outers:
+            if _point_in_ring(pt, poly[0]):
+                poly.append(h)
+                break
+    if len(outers) == 1:
+        return {'type': 'Polygon', 'coordinates': outers[0]}
+    return {'type': 'MultiPolygon', 'coordinates': outers}
+
+
 class SelangorDEM:
     """Fast local 30m Copernicus GLO-30 DEM loader & connected terrain flood-spread engine."""
 
@@ -457,9 +504,9 @@ class SelangorDEM:
         rc_c = int(round(r_f))
         cc_c = int(round(c_f))
 
-        r_start = max(0, rc_c - half_px)
+        r_start = (max(0, rc_c - half_px) // stride) * stride
         r_end = min(self.height, rc_c + half_px + stride)
-        c_start = max(0, cc_c - half_px)
+        c_start = (max(0, cc_c - half_px) // stride) * stride
         c_end = min(self.width, cc_c + half_px + stride)
 
         sub_raw, sub = self._bare_earth_subgrid(r_start, r_end, c_start, c_end, stride=stride)
@@ -609,6 +656,10 @@ class SelangorDEM:
             step_km_y = step_deg * 110.57
             step_km_x = step_deg * 111.32 * max(0.2, math.cos(math.radians(mean_lat)))
 
+        # Snap subgrid origin to a multiple of stride so slider/threshold changes never flip DEM parity.
+        r_start = (r_start // stride) * stride
+        c_start = (c_start // stride) * stride
+
         sub_raw, sub = self._bare_earth_subgrid(r_start, r_end, c_start, c_end, stride=stride)
         if sub is None:
             return None
@@ -636,7 +687,7 @@ class SelangorDEM:
             if len(path_rc) >= 3:
                 flow_paths.append([[round(lon0 + pc * step_deg, 5), round(lat0 - pr * step_deg, 5)] for pr, pc in path_rc])
 
-            base_head = {'Critical': 1.85, 'High': 1.35, 'Elevated': 0.95, 'Low': 0.55}.get(src['risk_level'], 0.80)
+            base_head = {'Critical': 1.85, 'High': 1.35, 'Elevated': 0.78, 'Low': 0.38}.get(src['risk_level'], 0.78)
             head_m = min(3.10, base_head + max(0.0, float(src['excess_m'])) * 0.70)
             if src.get('coastal') or channel_elev <= 5.0:
                 head_m = min(2.25, head_m * 0.80)

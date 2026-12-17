@@ -14,7 +14,7 @@ const toolNames = [
   'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
-  'pothole_reports', 'flood_risk_forecast',
+  'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h',
 ];
 
 async function records(endpoint, filters) {
@@ -141,6 +141,12 @@ async function serveTools() {
       district: district.optional(),
     }),
   }, (filters) => records('/api/flood-forecast', filters));
+  server.registerTool('storm_watch_48h', {
+    description: 'Query the dashboard’s 48-hour AI ensemble Storm Watch (ECMWF AIFS ENS 51-member global AI ensemble via dynamical.org + live official METMalaysia warnings) for Selangor, Kuala Lumpur, and Putrajaya. Returns Likely (p50) and Worst-Case (p90) 6-hour rainfall totals, estimated peak hourly bursts, ensemble agreement percentages, peak districts over the next 48 hours, and any active METMalaysia warnings. Keep this clearly distinguished from live JPS 1-6h river flood forecasts.',
+    inputSchema: z.object({
+      district: district.optional(),
+    }),
+  }, (filters) => records('/api/storm-watch', filters));
   server.registerTool('pothole_reports', {
     description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
     inputSchema: z.object({

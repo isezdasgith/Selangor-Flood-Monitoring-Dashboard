@@ -15,7 +15,7 @@
     #selangor-flood-outlook-bar {
       position: fixed;
       left: max(13rem, 36%);
-      bottom: max(2.25rem, env(safe-area-inset-bottom));
+      bottom: max(5.1rem, calc(env(safe-area-inset-bottom) + 5.1rem));
       transform: translateX(-50%);
       z-index: 42;
       display: flex;
@@ -109,7 +109,12 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
     }
+    .rsim-head:active { cursor: grabbing; }
     .rsim-head strong { font-size: 12px; color: #fef3c7; }
     .rsim-head button {
       border: 1px solid #475569;
@@ -394,6 +399,12 @@
     }
   }
 
+  function notifySimState() {
+    window.dispatchEvent(new CustomEvent('selangor:rain-sim-state', {
+      detail: { open: simOpen, activeDemo, spotCount: placedSpots.length },
+    }));
+  }
+
   function renderActive(horizon, demo = activeDemo) {
     activeHorizon = Number(horizon);
     activeDemo = Boolean(demo);
@@ -401,12 +412,12 @@
       btn.setAttribute('aria-pressed', String(val === activeHorizon));
     }
     if (cityDemoBtn) cityDemoBtn.setAttribute('aria-pressed', String(activeDemo));
-    if (simBtn) simBtn.setAttribute('aria-pressed', String(simOpen || activeDemo || placedSpots.length > 0));
     if (note) {
       if (placedSpots.length > 0) note.textContent = `· ${placedSpots.length} rain spot${placedSpots.length > 1 ? 's' : ''}`;
       else if (activeDemo) note.textContent = '· 4-city storm demo';
       else note.textContent = '· Experimental estimate';
     }
+    notifySimState();
   }
 
   async function applyForecast(h, demo) {
@@ -436,14 +447,6 @@
     bar.append(btn);
   }
 
-  const simBtn = document.createElement('button');
-  simBtn.type = 'button';
-  simBtn.className = 'outlook-demo-btn';
-  simBtn.textContent = 'Simulate Rain';
-  simBtn.title = 'Place 1 or more rainfall spots anywhere on the map (interacts with live JPS data + 30m DEM, read-only)';
-  simBtn.setAttribute('aria-pressed', 'false');
-  bar.append(simBtn);
-
   const note = document.createElement('span');
   note.className = 'outlook-note';
   note.textContent = '· Experimental estimate';
@@ -453,8 +456,8 @@
   simCard.id = 'selangor-rain-sim-card';
   simCard.hidden = true;
   simCard.innerHTML = `
-    <div class="rsim-head">
-      <strong>Multi-Spot Rainfall Simulator (Live JPS + 30m DEM)</strong>
+    <div class="rsim-head" title="Drag to move Rainfall Simulator">
+      <strong><span style="color:#94a3b8;margin-right:4px;">⋮⋮</span>Multi-Spot Rainfall Simulator (Live JPS + 30m DEM)</strong>
       <button type="button" data-rsim-close>Close</button>
     </div>
     <div class="rsim-actions">
@@ -613,19 +616,62 @@
     simDebounce = setTimeout(() => void runMultiSimulation(), 160);
   }
 
-  simBtn.addEventListener('click', () => {
-    simOpen = !simOpen;
+  let simCardDragged = false;
+  function positionSimCard() {
+    if (simCardDragged) return;
+    simCard.style.bottom = bar.hidden
+      ? 'max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem))'
+      : 'max(8.3rem, calc(env(safe-area-inset-bottom) + 8.3rem))';
+  }
+
+  function setSimOpen(next) {
+    simOpen = Boolean(next);
     simCard.hidden = !simOpen;
+    if (simOpen) positionSimCard();
     if (!simOpen) stopPicking();
     renderActive(activeHorizon, activeDemo);
-  });
+  }
 
-  closeBtn.addEventListener('click', () => {
-    simOpen = false;
-    simCard.hidden = true;
-    stopPicking();
-    renderActive(activeHorizon, activeDemo);
-  });
+  // Allow dragging the Rainfall Simulator card anywhere on screen.
+  const simHead = simCard.querySelector('.rsim-head');
+  if (simHead) {
+    let dragging = false, offX = 0, offY = 0;
+    simHead.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || ev.target.closest('button')) return;
+      const r = simCard.getBoundingClientRect();
+      dragging = true;
+      offX = ev.clientX - r.left;
+      offY = ev.clientY - r.top;
+      simHead.setPointerCapture?.(ev.pointerId);
+      ev.preventDefault();
+    });
+    simHead.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      const r = simCard.getBoundingClientRect();
+      const left = Math.max(8, Math.min(window.innerWidth - (r.width || 360) - 8, ev.clientX - offX));
+      const top = Math.max(8, Math.min(window.innerHeight - (r.height || 300) - 8, ev.clientY - offY));
+      simCardDragged = true;
+      simCard.style.left = `${Math.round(left)}px`;
+      simCard.style.top = `${Math.round(top)}px`;
+      simCard.style.bottom = 'auto';
+      simCard.style.transform = 'none';
+    });
+    const endDrag = (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      try { simHead.releasePointerCapture?.(ev.pointerId); } catch {}
+    };
+    simHead.addEventListener('pointerup', endDrag);
+    simHead.addEventListener('pointercancel', endDrag);
+  }
+
+  window.__selangorRainSim = {
+    toggle: () => setSimOpen(!simOpen),
+    setOpen: setSimOpen,
+    getState: () => ({ open: simOpen, activeDemo, spotCount: placedSpots.length }),
+  };
+
+  closeBtn.addEventListener('click', () => setSimOpen(false));
 
   pickBtn.addEventListener('click', () => {
     const map = getMap();
@@ -685,11 +731,7 @@
   function syncState(detail) {
     if (detail && typeof detail.visible === 'boolean') {
       bar.hidden = !detail.visible;
-      if (!detail.visible) {
-        simOpen = false;
-        simCard.hidden = true;
-        stopPicking();
-      }
+      positionSimCard();
       if (Number.isFinite(detail.horizon)) {
         renderActive(detail.horizon, typeof detail.demo === 'boolean' ? detail.demo : activeDemo);
       }
@@ -699,11 +741,7 @@
     if (bridge?.getFloodForecastState) {
       const st = bridge.getFloodForecastState();
       bar.hidden = !st.visible;
-      if (!st.visible) {
-        simOpen = false;
-        simCard.hidden = true;
-        stopPicking();
-      }
+      positionSimCard();
       if (Number.isFinite(st.horizon)) renderActive(st.horizon, Boolean(st.demo));
     }
   }

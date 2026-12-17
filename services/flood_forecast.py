@@ -20,7 +20,7 @@ import time
 from flood_ml import PooledFloodML, compute_api_7d, idw_nearest_rain, is_coastal_gauge
 from monitoring_queries import SEVERITY, number, snapshot_record
 from monitoring_store import MYT, point, station_code, station_district, station_snapshot, utc_now
-from selangor_dem import SelangorDEM
+from selangor_dem import SelangorDEM, rings_to_geojson_geometry
 
 
 ROOT = Path(__file__).resolve().parent
@@ -1045,11 +1045,9 @@ class FloodForecaster:
                 for band_idx, _th, rings in dem_res['bands']:
                     ramp_idx = min(band_idx, len(ramp) - 1)
                     _frac, color, opacity = ramp[ramp_idx]
-                    geom = (
-                        {'type': 'Polygon', 'coordinates': [rings[0]]}
-                        if len(rings) == 1
-                        else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
-                    )
+                    geom = rings_to_geojson_geometry(rings)
+                    if not geom:
+                        continue
                     props = dict(base_props)
                     props.update({
                         'fill': color,
@@ -1192,7 +1190,7 @@ class FloodForecaster:
                     peak_fp = min(99, peak_fp + 6 * merged_basins)
                     peak_fp_text = f"{peak_fp}% (Compounded — {len(cluster)} heavy rain gauges merging)"
 
-                use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.06)
+                use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.015)
                 lead = max(cluster, key=lambda r: float(r.get('rain_1h') or 0.0))
                 districts_hit = ', '.join(sorted({r['district'] for r in cluster if r.get('district')})) or lead['district']
                 if len(cluster) == 1:
@@ -1236,11 +1234,9 @@ class FloodForecaster:
                 if use_dem:
                     for band_idx, _th, rings in dem_res['bands']:
                         _frac, color, opacity = ramp[min(band_idx, len(ramp) - 1)]
-                        geom = (
-                            {'type': 'Polygon', 'coordinates': [rings[0]]}
-                            if len(rings) == 1
-                            else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
-                        )
+                        geom = rings_to_geojson_geometry(rings)
+                        if not geom:
+                            continue
                         props = dict(base_props)
                         props.update({
                             'fill': color,
@@ -1403,18 +1399,16 @@ class FloodForecaster:
         overall_risk = rank_to_risk[peak_rank]
         peak_fp = min(99, max(m['flash_flood_prob_pct'] for m in spot_meta) + (6 * merged_basins))
 
-        use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.06)
+        use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.015)
         ramp = GRADIENT_RAMPS[overall_risk]
         features = []
 
         if use_dem:
             for band_idx, _th, rings in dem_res['bands']:
                 _frac, color, opacity = ramp[min(band_idx, len(ramp) - 1)]
-                geom = (
-                    {'type': 'Polygon', 'coordinates': [rings[0]]}
-                    if len(rings) == 1
-                    else {'type': 'MultiPolygon', 'coordinates': [[r] for r in rings]}
-                )
+                geom = rings_to_geojson_geometry(rings)
+                if not geom:
+                    continue
                 features.append({
                     'type': 'Feature',
                     'geometry': geom,
@@ -1433,10 +1427,11 @@ class FloodForecaster:
                 meta['drained_downhill'] = sr['drained_downhill']
         else:
             for src in sources:
+                compact_r = min(0.55, src['max_radius_km'] * 0.24)
                 for ring_idx, (frac, color, opacity) in enumerate(GRADIENT_RAMPS[src['risk_level']]):
                     features.append({
                         'type': 'Feature',
-                        'geometry': _gaussian_ellipse_polygon(src['lon'], src['lat'], src['max_radius_km'] * frac, src['river_angle']),
+                        'geometry': _gaussian_ellipse_polygon(src['lon'], src['lat'], compact_r * frac, src['river_angle']),
                         'properties': {'kind': 'flood', 'fill': color, 'fill_opacity': opacity, 'band': ring_idx},
                     })
 
@@ -1454,7 +1449,7 @@ class FloodForecaster:
                 },
             })
 
-        total_area = dem_res['total_area_km2'] if use_dem else round(sum(math.pi * (s['max_radius_km'] * 0.45) ** 2 for s in sources), 2)
+        total_area = dem_res['total_area_km2'] if use_dem else round(sum(math.pi * (min(0.55, s['max_radius_km'] * 0.24) * 0.65) ** 2 for s in sources), 2)
         first = spot_meta[0]
         river_interactions = [m['nearby_river_interaction'] for m in spot_meta if m.get('nearby_river_interaction')]
         downhill_count = sum(1 for m in spot_meta if m.get('drained_downhill'))
@@ -1484,6 +1479,342 @@ class FloodForecaster:
                 'effective_api_text': first['effective_api_text'],
                 'spots': spot_meta,
             },
+            'geojson': {'type': 'FeatureCollection', 'features': features},
+        }
+
+    def live_rain_runoff(self, metric='1h', min_mm=11.0, count_only=False):
+        """Compute live 30m DEM terrain runoff directly from all currently raining JPS rain gauges.
+
+        Uses each gauge's exact actual measured rainfall (Last 1h mm/hr or Today total mm),
+        live 7-day ground wetness (API), and nearby live JPS river gauges, clustering neighbouring
+        raining gauges onto one shared 30m Copernicus DEM grid so runoff merges and compounds naturally.
+        """
+        m = 'today' if str(metric or '').strip().lower() == 'today' else '1h'
+        try:
+            thresh = max(1.0, min(150.0, float(min_mm)))
+        except (TypeError, ValueError):
+            thresh = 11.0 if m == '1h' else 20.0
+
+        data = self.compute(0)
+        rain_points = data.get('rain_points') or []
+        live_stations = data.get('stations') or []
+
+        def _val(rp):
+            return float(rp.get('rain_today') or 0.0) if m == 'today' else float(rp.get('rain_1h') or 0.0)
+
+        def _dedupe_gauges(items):
+            kept = []
+            for rp in items:
+                lo, la = rp['xy']
+                cos_l = max(0.2, math.cos(math.radians(la)))
+                if any(
+                    math.hypot((lo - a['xy'][0]) * 111.32 * cos_l, (la - a['xy'][1]) * 110.57) < 0.45
+                    for a in kept
+                ):
+                    continue
+                kept.append(rp)
+            return kept
+
+        # Filter to gauges with valid coords and reading >= threshold, sorted highest first.
+        valid_rps = [
+            rp for rp in rain_points
+            if rp.get('xy') and 100.70 <= rp['xy'][0] <= 102.05 and 2.50 <= rp['xy'][1] <= 3.96
+        ]
+        candidates = [rp for rp in valid_rps if _val(rp) >= thresh]
+        candidates.sort(key=lambda rp: (_val(rp), float(rp.get('rain_today') or 0.0)), reverse=True)
+
+        # Deduplicate co-located (F2)/legacy gauges within 0.45 km (keeping the stronger actual reading).
+        active = _dedupe_gauges(candidates)[:28]
+
+        # Quick deduplicated summary counts across all gauges for the front-page live badge.
+        r1_sorted = sorted(
+            (rp for rp in valid_rps if float(rp.get('rain_1h') or 0.0) >= 5.0),
+            key=lambda rp: float(rp.get('rain_1h') or 0.0),
+            reverse=True,
+        )
+        r1_deduped = _dedupe_gauges(r1_sorted)
+        mod_count = sum(1 for rp in r1_deduped if float(rp.get('rain_1h') or 0.0) >= 11.0)
+        heavy_count = sum(1 for rp in r1_deduped if float(rp.get('rain_1h') or 0.0) >= 31.0)
+        light_plus_count = len(r1_deduped)
+        peak_rp = active[0] if active else None
+
+        if count_only:
+            return {
+                'ready': True,
+                'metric': m,
+                'min_mm': thresh,
+                'active_gauge_count': len(active),
+                'badge_count_1h_mod': mod_count,
+                'badge_count_1h_heavy': heavy_count,
+                'badge_count_1h_5mm': light_plus_count,
+                'peak_gauge': (
+                    {
+                        'name': peak_rp['name'],
+                        'district': peak_rp['district'],
+                        'value_mm': round(_val(peak_rp), 1),
+                        'rain_1h': round(float(peak_rp.get('rain_1h') or 0.0), 1),
+                        'rain_today': round(float(peak_rp.get('rain_today') or 0.0), 1),
+                    }
+                    if peak_rp else None
+                ),
+                'updated_myt': data['updated_myt'],
+            }
+
+        if not active:
+            return {
+                'ready': True,
+                'metric': m,
+                'min_mm': thresh,
+                'unit': 'mm today' if m == 'today' else 'mm/hr',
+                'updated_myt': data['updated_myt'],
+                'active_gauge_count': 0,
+                'cluster_count': 0,
+                'merged_basins': 0,
+                'total_area_km2': 0.0,
+                'overall_risk': 'Low',
+                'clusters': [],
+                'top_gauges': [],
+                'geojson': {'type': 'FeatureCollection', 'features': []},
+            }
+
+        # Single-linkage spatial clustering (9.5 km) so neighbouring raining gauges share ONE 30m DEM grid
+        # and their downhill runoff merges & compounds naturally!
+        clusters = []
+        visited = [False] * len(active)
+        for i in range(len(active)):
+            if visited[i]:
+                continue
+            visited[i] = True
+            q = [i]
+            grp = []
+            while q:
+                cur = q.pop()
+                grp.append(active[cur])
+                lo1, la1 = active[cur]['xy']
+                cos_l = max(0.2, math.cos(math.radians(la1)))
+                for j in range(len(active)):
+                    if visited[j]:
+                        continue
+                    lo2, la2 = active[j]['xy']
+                    if math.hypot((lo2 - lo1) * 111.32 * cos_l, (la2 - la1) * 110.57) <= 9.5:
+                        visited[j] = True
+                        q.append(j)
+            clusters.append(grp)
+
+        rank_to_risk = {v: k for k, v in RISK_ORDER.items()}
+        features = []
+        cluster_summaries = []
+        all_gauge_rows = []
+        total_area = 0.0
+        total_merged = 0
+        overall_peak_rank = 0
+
+        for cid, grp in enumerate(clusters, 1):
+            sources = []
+            grp_peak_rank = 0
+            grp_river_notes = []
+            grp_gauge_meta = []
+
+            for rp in grp:
+                lon, lat = rp['xy']
+                r1 = float(rp.get('rain_1h') or 0.0)
+                rtod = float(rp.get('rain_today') or 0.0)
+                api = float(rp.get('api_7d') or 15.0)
+                val = rtod if m == 'today' else r1
+                # Convert Today cumulative rain cleanly into an effective runoff intensity equivalent
+                # (e.g., 60 mm accumulated today ~ 35 mm/h runoff stress on soaked soil).
+                eff_mm_hr = (rtod * 0.58) if m == 'today' else r1
+
+                # Couple with nearby live JPS river gauges within 4.5 km.
+                cos_l = max(0.2, math.cos(math.radians(lat)))
+                river_stress = 0.0
+                for st in live_stations:
+                    coords = st.get('coordinates')
+                    if not coords:
+                        continue
+                    dkm = math.hypot((coords[0] - lon) * 111.32 * cos_l, (coords[1] - lat) * 110.57)
+                    if dkm < 4.5:
+                        cat_sc = {'danger': 1.0, 'warning': 0.7, 'alert': 0.4, 'normal': 0.0}.get(st.get('current_category'), 0.0)
+                        sl_sc = max(0.0, float(st.get('slope_m_hr') or 0.0)) * 1.2
+                        stress = min(1.2, cat_sc + sl_sc)
+                        if stress > river_stress:
+                            river_stress = stress
+                            if cat_sc > 0 or (st.get('slope_m_hr') or 0.0) >= RISING_WATCH_NEAR_ALERT_SLOPE:
+                                note = f"{st['station_name']} ({st['current_category']})"
+                                if note not in grp_river_notes:
+                                    grp_river_notes.append(note)
+
+                wet_mult = 1.28 if api >= 95.0 else (1.14 if api >= 55.0 else (1.0 if api >= 25.0 else 0.88))
+
+                # Risk classification aligned to official Public InfoBanjir / JPS Selangor scale.
+                if eff_mm_hr > 60.0 or (eff_mm_hr >= 45.0 and (api >= 85.0 or river_stress >= 0.4)):
+                    risk = 'Critical'
+                elif eff_mm_hr >= 31.0 or (eff_mm_hr >= 22.0 and (api >= 75.0 or river_stress >= 0.3)):
+                    risk = 'High'
+                elif eff_mm_hr >= 11.0:
+                    risk = 'Elevated'
+                else:
+                    risk = 'Low'
+                grp_peak_rank = max(grp_peak_rank, RISK_ORDER[risk])
+
+                elev_m = self.dem.elevation_at(lon, lat) if self.dem.ready else None
+                coastal_flat = elev_m is not None and elev_m <= 10.0
+                rain_angle = _nearest_river_angle(lon, lat, self.river_segments)
+                # Honest physics scaling: light/moderate rain (5-20 mm/h) stays compact & localized;
+                # heavy/very heavy rain (31-60+ mm/h) drives deeper & wider valley accumulation.
+                excess_m = round(min(2.1, (eff_mm_hr / 48.0) * 0.78 * wet_mult + 0.40 * river_stress), 2)
+                max_km = round(min(4.8, max(0.95, (0.85 + 0.045 * eff_mm_hr) * (1.14 if coastal_flat else 0.90))), 2)
+
+                sources.append({
+                    'lon': lon,
+                    'lat': lat,
+                    'risk_level': risk,
+                    'excess_m': excess_m,
+                    'max_radius_km': max_km,
+                    'coastal': coastal_flat,
+                    'river_angle': rain_angle,
+                })
+                row = {
+                    'name': rp['name'],
+                    'district': rp['district'],
+                    'lon': round(lon, 5),
+                    'lat': round(lat, 5),
+                    'rain_1h': round(r1, 1),
+                    'rain_today': round(rtod, 1),
+                    'value_mm': round(val, 1),
+                    'api_7d': round(api, 1),
+                    'api_text': _api_wetness_label(api),
+                    'jps_category': (
+                        f"Today Total ({round(rtod, 1)} mm · {round(r1, 1)} mm/h now)"
+                        if m == 'today'
+                        else _jps_rain_intensity_label(r1)
+                    ),
+                    'risk_level': risk,
+                    'elev_m': round(elev_m, 1) if elev_m is not None else None,
+                }
+                grp_gauge_meta.append(row)
+                all_gauge_rows.append(row)
+
+            dem_res = self.dem.multi_point_terrain_spread(sources) if self.dem.ready else None
+            merged = int((dem_res or {}).get('merged_basins', 0))
+            if merged > 0 and grp_peak_rank < RISK_ORDER['Critical'] and max(s['excess_m'] for s in sources) >= 0.45:
+                grp_peak_rank += 1
+            cluster_risk = rank_to_risk[grp_peak_rank]
+            overall_peak_rank = max(overall_peak_rank, grp_peak_rank)
+            total_merged += merged
+
+            use_dem = bool(dem_res and dem_res.get('bands') and (dem_res.get('total_area_km2') or 0.0) >= 0.015)
+            area_km2 = round(float(dem_res['total_area_km2']), 2) if use_dem else round(sum(math.pi * (min(0.45, s['max_radius_km'] * 0.22) * 0.65) ** 2 for s in sources), 2)
+            total_area += area_km2
+
+            lead = grp_gauge_meta[0]
+            districts_txt = ', '.join(sorted({g['district'] for g in grp_gauge_meta if g.get('district')})) or lead['district']
+            unit_lbl = 'mm today' if m == 'today' else 'mm/hr'
+            gauges_summary = ', '.join(f"{g['name']} ({g['value_mm']} {unit_lbl})" for g in grp_gauge_meta[:5])
+            if len(grp_gauge_meta) > 5:
+                gauges_summary += f" +{len(grp_gauge_meta) - 5} more"
+            first_spot = ((dem_res or {}).get('spots') or [{}])[0]
+            valley_elev = first_spot.get('valley_elev_m') or lead.get('elev_m')
+            cluster_title = (
+                f"{lead['name']} ({lead['district']})"
+                if len(grp_gauge_meta) == 1
+                else f"{districts_txt} Rain Cluster ({len(grp_gauge_meta)} live gauges)"
+            )
+            c_props = {
+                'kind': 'flood',
+                'cluster_id': cid,
+                'cluster_title': cluster_title,
+                'districts': districts_txt,
+                'risk_level': cluster_risk,
+                'gauge_count': len(grp_gauge_meta),
+                'peak_mm': lead['value_mm'],
+                'unit': unit_lbl,
+                'jps_category': lead['jps_category'],
+                'area_km2': area_km2,
+                'merged_basins': merged,
+                'valley_elev_m': valley_elev,
+                'wetness': lead['api_text'],
+                'river_note': ', '.join(grp_river_notes[:2]) if grp_river_notes else 'No Alert+ river within 4.5 km',
+                'gauges_text': gauges_summary,
+                'updated_myt': data['updated_myt'],
+            }
+
+            ramp = GRADIENT_RAMPS[cluster_risk]
+            if use_dem:
+                for band_idx, _th, rings in dem_res['bands']:
+                    _frac, color, opacity = ramp[min(band_idx, len(ramp) - 1)]
+                    geom = rings_to_geojson_geometry(rings)
+                    if not geom:
+                        continue
+                    props = dict(c_props)
+                    props.update({'fill': color, 'fill_opacity': round(opacity * 0.92, 3), 'band': band_idx})
+                    features.append({'type': 'Feature', 'geometry': geom, 'properties': props})
+                for fpath in dem_res.get('flow_paths') or []:
+                    features.append({
+                        'type': 'Feature',
+                        'geometry': {'type': 'LineString', 'coordinates': fpath},
+                        'properties': {'kind': 'flow', 'cluster_id': cid},
+                    })
+            else:
+                for src in sources:
+                    for ring_idx, (frac, color, opacity) in enumerate(GRADIENT_RAMPS[src['risk_level']]):
+                        props = dict(c_props)
+                        props.update({'fill': color, 'fill_opacity': round(opacity * 0.85, 3), 'band': ring_idx})
+                        features.append({
+                            'type': 'Feature',
+                            'geometry': _gaussian_ellipse_polygon(src['lon'], src['lat'], src['max_radius_km'] * frac, src['river_angle']),
+                            'properties': props,
+                        })
+
+            for g in grp_gauge_meta:
+                pin_style = RISK_STYLES[g['risk_level']]
+                features.append({
+                    'type': 'Feature',
+                    'geometry': {'type': 'Point', 'coordinates': [g['lon'], g['lat']]},
+                    'properties': {
+                        'kind': 'gauge',
+                        'name': g['name'],
+                        'district': g['district'],
+                        'value_mm': g['value_mm'],
+                        'rain_1h': g['rain_1h'],
+                        'rain_today': g['rain_today'],
+                        'unit': unit_lbl,
+                        'label': f"{g['value_mm']:.0f}",
+                        'jps_category': g['jps_category'],
+                        'risk_level': g['risk_level'],
+                        'elev_m': g['elev_m'],
+                        'wetness': g['api_text'],
+                        'color': pin_style['pin'],
+                        'updated_myt': data['updated_myt'],
+                    },
+                })
+
+            cluster_summaries.append({
+                'id': cid,
+                'title': cluster_title,
+                'districts': districts_txt,
+                'risk_level': cluster_risk,
+                'gauge_count': len(grp_gauge_meta),
+                'peak_mm': lead['value_mm'],
+                'area_km2': area_km2,
+                'merged_basins': merged,
+                'center': [lead['lon'], lead['lat']],
+            })
+
+        all_gauge_rows.sort(key=lambda g: g['value_mm'], reverse=True)
+        return {
+            'ready': True,
+            'metric': m,
+            'min_mm': thresh,
+            'unit': 'mm today' if m == 'today' else 'mm/hr',
+            'updated_myt': data['updated_myt'],
+            'active_gauge_count': len(active),
+            'cluster_count': len(cluster_summaries),
+            'merged_basins': total_merged,
+            'total_area_km2': round(total_area, 2),
+            'overall_risk': rank_to_risk[overall_peak_rank],
+            'clusters': cluster_summaries,
+            'top_gauges': all_gauge_rows[:10],
             'geojson': {'type': 'FeatureCollection', 'features': features},
         }
 

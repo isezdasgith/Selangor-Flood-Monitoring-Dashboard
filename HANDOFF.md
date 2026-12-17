@@ -1,175 +1,253 @@
-# Selangor Flood Monitoring Dashboard Handoff
+# Selangor Flood Monitoring Dashboard — Complete Technical & Project Handoff
 
-Updated 8 December 2026 (Malaysia time).
+**Last updated:** 17 December 2026 (Malaysia Time, UTC+8)  
+**GitHub repository:** `https://github.com/isezdasgith/Selangor-Flood-Monitoring-Dashboard` (branch `main`)  
+**Workspace root:** `D:\Downloads\GeoLibre`  
+**Active project directory:** `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`
 
-## Project status
+> **Purpose of this document:** If you are starting a fresh AI chat or taking over development, this file contains the complete current state, architecture, feature inventory, design decisions, data sources, API endpoints, database schema, environment quirks, and next-step roadmap so you can resume immediately without losing context.
 
-- **GeoLibre dashboard and data collection are in place.** The combined service saves JPS river levels, rainfall, telemetry alerts and siren feeds to PostgreSQL/PostGIS, archives online flood news, and runs an automatic hourly multilingual (English, Malay, Chinese) X social-media flood collector. The map shows stations, waterways, boundaries, camera locations, online flood news, and purple unverified **Social Media News (X)** pins and area outlines.
-- **Public dashboard sharing was tested with a Cloudflare Quick Tunnel.** The `/full/` entry point opens the saved Selangor project, shows the **Social Media News** toggle button next to **Flood news**, and displays Ask Hermes. The tunnel runs from the host laptop and its public address is temporary.
-- **Ask Hermes has 14 dashboard tools and interactive map visualization.** It can answer questions across JPS telemetry, online news, and archived X social posts, rank stations by historical Alert/Warning/Danger exceedance frequency or current rainfall, and emit clickable **Show on map** and **Visualize on map** buttons that switch layers, draw non-overlapping callout pills with leader lines, highlight districts, and zoom the GeoLibre map.
-- **Standalone X pilot remains archived in `Selangor_X_Flood_Pilot_Manual`.** Live multilingual X collection is now integrated directly into the main PostGIS dashboard (`services/X_Flood_Collector.py`), running automatically every 60 minutes with a 100-post/day Malaysia-time cap.
+---
 
-## Working folders
+## 1. Executive Summary — What Has Been Built
 
-The workspace is `D:\Downloads\GeoLibre`. Run the main dashboard and Hermes commands from `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`.
+The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, forecasting, and AI assistant platform built on **GeoLibre (MapLibre GL)**, **Python (`http.server` + `psycopg` + `numpy`)**, **PostgreSQL/PostGIS**, and **Ask Hermes (Node.js MCP gateway)**.
 
-| Folder or file | Purpose |
+### Complete Feature Inventory (as of 17 Dec 2026)
+
+1. **Live JPS Selangor Telemetry & PostGIS Archival**
+   - Polls official JPS feeds every ~5 minutes (`water`, `rain`, `alerts`, `sirens`, `sirenStations`, `territories`) and deduplicates history in PostgreSQL/PostGIS (`selangor_monitoring.jps_records` & `feed_state`).
+   - Displays ~270 river water-level stations (with per-station Alert/Warning/Danger thresholds), ~320+ rain gauges (Last 1h and Since Midnight), highlighted waterways, siren stations, and JPS camera locations.
+   - Automatically flags stale (>90 min), future-dated, offline, or conflicting rainfall readings.
+
+2. **Live Multi-Source Flood & Hazard Intelligence (2-Stage AI Filtered)**
+   - **Online Flood News (`Flood_News_Collector.py`):** Polls news feeds every 15 minutes, geolocates Selangor/KL/Putrajaya places, applies 2-stage AI relevance filtering, and displays pins (7d) + area outlines (72h).
+   - **Social Media News — X (`X_Flood_Collector.py`):** Automatic hourly multilingual (EN / BM / ZH) X flood collector across 8 region query groups with a persisted 100-post/day MYT budget cap (4 waves of 25 at `00:00`, `06:00`, `12:00`, `18:00` MYT) stored in PostgreSQL `feed_state` (`x_flood_state`).
+   - **Pothole & Road Hazard Monitoring (`Pothole_Collector.py`, `pothole_panel.js`):** Collects X pothole reports + accepts direct community photo uploads via **`Report Pothole`** (`POST /full/potholes/report`) verified by **Gemini Vision** (`ai_confidence`, `ai_reason`, `severity`), stored with photo bytes in `selangor_monitoring.pothole_reports`.
+
+3. **30m ESA Copernicus GLO-30 DEM & 3D Elevation Layer (`selangor_dem.py`, `dem_control.js`)**
+   - Local 30m bare-earth elevation archive (`services/selangor_dem.npz`, ~21.4 MB) + pre-rendered 3D hillshade hypsometric overlay (`services/selangor_dem_overlay.png`, clipped strictly to Selangor/KL/Putrajaya).
+   - Toggleable **`3D Elevation DEM`** front-page button with opacity slider, `3D Tilt` (48° pitch), and live cursor hover elevation readout (`/full/api/elevation?lon=...&lat=...`).
+   - Always stays stacked strictly **below** Storm Watch, Live Rain Runoff, Simulate Rain, and Flood Forecast polygons so terrain colours never wash out flood/rain overlays.
+
+4. **1–6h Flood Risk Forecast (`flood_forecast.py`, `flood_ml.py`, `forecast_bar.js`)**
+   - Pure live JPS telemetry + pooled ML nowcast (`Now`, `+1h`, `+3h`, `+6h`) — **no synthetic/fake telemetry** and **no database persistence of forecasts** (on-demand recalculation from saved JPS history).
+   - Filters out calm/steady rivers so only Alert/Warning/Danger stations or noticeably rising rivers appear cleanly on the map.
+   - Connected 30m DEM terrain flood spread with D8 downhill routing and RFC 7946 dry-hill hole cutouts (`rings_to_geojson_geometry`).
+   - Note: Clicking Flood Outlook time horizons does **not** auto-toggle the 3D Elevation DEM layer.
+
+5. **48-Hour AI Ensemble `Storm Watch (AI)` (`storm_watch.py`, `storm_watch_ui.js`)** *(Built 16–17 Dec 2026)*
+   - Powered by **free open-data ECMWF AIFS ENS** (51-member AI ensemble, `0.25°` / ~25 km, `CC BY 4.0`) fetched directly from `dynamical.org` S3 Icechunk store (`icechunk`, `zarr`, `xarray`), refreshed every 45 minutes with disk caching (`services/storm_watch_cache.json`, schema v5).
+   - Combined with live official **METMalaysia warnings** (`https://api.data.gov.my/weather/warning?limit=20`, refreshed every 15 minutes).
+   - **16 smooth 3-hour frames (48h)** with Play/Pause animation, timeline scrubber, quick jumps (`Now`, `+6h`, `+12h`, `+24h`, `+36h`, `+48h`), draggable panel (position persisted in `localStorage`), and clickable SVG `p10–p90` uncertainty chart.
+   - **`Likely (p50)` vs `Worst-Case (p90)`** toggle + **51-member agreement confidence %**.
+   - **Exact Selangor District Polygon Masking:** Chart bars, peak district readout, and peak coordinates are computed strictly inside the 11 real district polygons from `SelangorMonitoring.geolibre` on the exact upsampled smooth radar grid (`factor=4`), preventing offshore Straits of Malacca or neighbouring Pahang/Perak rain from leaking into Selangor stats.
+   - **Graduated Isohyet Contour Map Styling:** Trace drizzle (`< 2.5 mm/6h`) stays cleanly dark/unshaded. Above `2.5 mm/6h`, renders an 8-band progressive radar fill (`2.5 → 3.5 → 5.0 → 7.0 → 11.0 → 15.0 → 24.0 → 35.0 mm/6h`) paired with graduated contour outlines (`selangor-storm-watch-outline`) clipped strictly beneath `layer-selangor-state-mask`, plus toggleable `0.12°` (~13 km) surface wind direction arrows (`→ Wind`).
+   - **Honest JPS Malaysia Rain Standardisation:** Displays the raw transparent `Model 25 km avg: X.X mm/6h` alongside a calibrated **`Est. local gauge burst: ~lo–hi mm/hr`** (`1.7x–2.5x`, midpoint `2.1x`, validated against the 16 Dec Klang storm where `7.7 mm/6h` model avg produced `17–22 mm/hr` at live JPS gauges) and JPS legend (`Light 1–10/h`, `Mod 11–30/h`, `Heavy 31–60/h`, `V.Heavy >60/h`).
+   - **`Preview Peak on 30m DEM Terrain`** one-click button routes the forecast peak's realistic JPS-equivalent local burst directly onto the 30m Copernicus DEM terrain engine.
+   - **WeatherNext 3 Ready:** Designed with a clean provider abstraction so **Google WeatherNext 3 (`0.1°` hourly)** can drop straight into Storm Watch once Google approves the user's submitted WeatherNext data access request.
+
+6. **Front-Page `Live Rain Runoff` & `Simulate Rain` (`live_runoff_ui.js`, `flood_forecast.py`, `forecast_bar.js`)** *(Built 16 Dec 2026)*
+   - Both **`[Live Rain Runoff · N]`** (blue, with 60s auto-updating count badge of actively raining JPS gauges) and **`[Simulate Rain]`** (amber, promoted out of hidden `Flood forecast` bar) sit permanently on the bottom-left front-page dock.
+   - **`Live Rain Runoff`** reads 100% real live JPS rain gauge readings:
+     - Switch between **`Last 1h (mm/hr)`** (threshold pills `≥ 5`, `≥ 11 JPS Mod+`, `≥ 31 JPS Heavy+`) and **`Today Total (mm)`** (`≥ 10`, `≥ 20`, `≥ 40 mm`).
+     - Deduplicates co-located `(F2)` / legacy gauges within `0.45 km`, couples with each location's live **7-day Antecedent Precipitation Index (API)** soil wetness and **nearby live JPS rivers (`≤ 4.5 km`)**, and spatially clusters neighbouring raining gauges (`≤ 9.5 km`) onto **one shared 30m DEM grid** so downhill runoff merges and compounds naturally.
+     - Includes clickable basin & gauge popups, **`Zoom to Active Rain`**, clickable top-gauge list, **`→ Flow`** downhill arrows toggle, 60-second automatic refresh, and draggable panel.
+   - **`Simulate Rain`** supports up to 12 interactive multi-point rain spots on one shared 30m DEM grid (merged valleys compound water depth +65%), live or custom soil wetness, JPS rain presets, and a draggable card independent of the `Flood forecast` layer.
+   - **Terrain Physics Calibrations (16 Dec):** Phase-locked DEM subgrid origins (`r_start // stride * stride`) prevent slider parity jumps; RFC 7946 `rings_to_geojson_geometry` cuts out elevated dry hills cleanly; calibrated Light/Moderate water head keeps Light rain (`5 mm/hr`) compact (`~0.05 km²` at Taman Sri Muda) while Heavy/Very Heavy (`75 mm/hr`) overtops basins (`~10.9 km²`). *(Note: 30m DEM models surface terrain pooling only and does not include underground storm drains, pumps, or retention gates.)*
+
+7. **Mobile & Front-Page Layout Polish**
+   - Automatic desktop-width mobile viewport (`<meta name="viewport" content="width=1024, viewport-fit=cover">`) in `dashboard_startup.js` and `monitoring_http.py` so mobile phones (e.g. Samsung S26 Ultra) open directly in full desktop layout at comfortable scale without tapping "Desktop site".
+   - All 6 front-page bottom controls sit in one clean, non-overlapping row:
+     - Bottom-left: `[Live Rain Runoff · N]` `[Simulate Rain]`
+     - Bottom-right: `[Storm Watch (AI)]` `[3D Elevation DEM]` `[Report Pothole]` `[Ask Hermes]`
+   - Floating bars (`Storm Watch` timeline and `Flood Outlook` bar) lift dynamically above the docks so no button is ever blocked.
+   - Gzip compression (`compress=True`) enabled on all heavy JSON/GeoJSON endpoints.
+
+8. **Ask Hermes AI Assistant (`Start_Hermes_Chat.cjs`, `hermes_chat.py`, `hermes_panel.js`)**
+   - **17 read-only MCP tools** querying the local API on port `8781` (backed by PostgreSQL + live Storm Watch / Flood Forecast engines), plus clickable **Show on map** and **Visualize on map** buttons and a resizable chat window.
+
+---
+
+## 2. Folder Structure & Key Files
+
+All paths below are relative to `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined` unless noted.
+
+| File / Folder | Responsibility |
 | --- | --- |
-| [Combined PostGIS dashboard](Selangor_Monitoring_Combined_PostGIS/Selangor_Monitoring_Combined/) | Active project with the collector, local data API, public dashboard, and Hermes integration |
-| [START_HERE.txt](Selangor_Monitoring_Combined_PostGIS/Selangor_Monitoring_Combined/START_HERE.txt) | Project setup, local GeoLibre plugin instructions, and database notes |
-| [GeoLibre-Web-Source](GeoLibre-Web-Source/) | Frontend source, built assets for `/full/`, and Node dependencies used by the dashboard and Hermes |
-| `Selangor_Monitoring_Combined` at the workspace root | Earlier project copy |
-| `Selangor_River_Level_Pilot` | Earlier river history source that can be imported on first initialization |
-| [Selangor_X_Flood_Pilot_Manual](Selangor_X_Flood_Pilot_Manual/README.md) | Standalone X pilot with its own GeoLibre project, local status page, query configuration, and demo |
+| `Start_Selangor_Monitoring.cmd` | Windows launcher for `services/Start_Selangor_Monitoring.py` |
+| `services/Start_Selangor_Monitoring.py` | Main entry point: initializes PostGIS, starts collectors, `FloodForecaster`, `StormWatchService`, and local (`8781`) + public (`8782`) HTTP servers |
+| `services/monitoring_http.py` | HTTP router for `/full/`, `/map/*.geojson`, `/api/*`, `/full/api/*`, gzipped responses, static script injection, viewport rewriting, and Hermes chat proxy |
+| `services/monitoring_schema.sql` | PostGIS schema (`selangor_monitoring`) defining all 5 tables and GiST/time indexes |
+| `services/monitoring_store.py` | PostgreSQL/PostGIS persistence layer, district lookup, timestamp normalization, and trend helpers |
+| `services/monitoring_queries.py` | SQL analytics powering Hermes tools (`rainfall_ranking`, `water_alerts_overview`, `threshold_exceedance_summary`, `district_overview`, `compare_stations`, etc.) |
+| `services/jps_web_relay.py` | Upstream JPS Selangor HTTP feed reader & error formatter |
+| `services/selangor_dem.py` | 30m Copernicus GLO-30 DEM loader, bare-earth filter, D8 downhill routing, `connected_terrain_spread`, `multi_point_terrain_spread`, `rings_to_geojson_geometry`, and hillshade PNG builder |
+| `services/selangor_dem.npz` | Cached 30m Copernicus DEM elevation matrix for Selangor (~21.4 MB) |
+| `services/selangor_dem_overlay.png` | Pre-rendered Selangor-clipped 3D hillshade elevation PNG (~2.5 MB) |
+| `services/flood_forecast.py` | 1–6h hybrid flood risk nowcast, `simulate_rain_multi()`, and `live_rain_runoff()` (live JPS gauge runoff engine) |
+| `services/flood_ml.py`, `services/flood_ml_model.json` | Pooled ridge-regression water-level ML model trained on live JPS river history |
+| `services/storm_watch.py` | 48h AI Ensemble Storm Watch (`ECMWF AIFS ENS` via `dynamical.org` Icechunk + METMalaysia warnings, exact 11-district polygon masks, 8-band contours, wind arrows, JPS burst downscaling, disk cache `storm_watch_cache.json`) |
+| `services/Flood_News_Collector.py`, `Flood_News_Places.json`, `Flood_News_Areas.geojson` | Online flood news scraper, 2-stage AI filter, and Selangor geolocation |
+| `services/X_Flood_Collector.py`, `X_Flood_Queries.json` | Hourly multilingual (EN/BM/ZH) X flood collector with persisted 100-post/day MYT ledger |
+| `services/Pothole_Collector.py`, `Pothole_Queries.json` | X pothole collector + community photo upload + Gemini Vision verification |
+| `services/hosted_map.py`, `SelangorMonitoring.geolibre` | GeoLibre project definition, layer styles, and Selangor district boundary polygons (`selangor-district-boundaries`) |
+| `services/dashboard_startup.js` | Runtime bootstrap injected into `/full/index.html`: sets `1024px` mobile viewport, loads project URL, injects all custom UI scripts, and bridges GeoLibre map instance (`window.__selangorDashboardViz`) |
+| `services/live_runoff_ui.js` | Front-page bottom-left dock (`[Live Rain Runoff · N]` + `[Simulate Rain]`), draggable Live Rain Runoff panel, 60s badge polling, and clickable runoff/gauge map popups |
+| `services/forecast_bar.js` | `Flood Outlook` horizon bar (`Now / +1h / +3h / +6h`) + draggable multi-point `Simulate Rain` panel + `window.__selangorRainSim` bridge |
+| `services/storm_watch_ui.js` | `[Storm Watch (AI)]` button, draggable 48h card, p10–p90 SVG chart, timeline player, graduated isohyet contour outlines, wind arrows toggle, and `Preview Peak on 30m DEM Terrain` |
+| `services/dem_control.js` | `[3D Elevation DEM]` button, opacity/3D-tilt legend, live hover elevation readout, and bottom-right dock layout manager |
+| `services/pothole_panel.html`, `services/pothole_panel.js` | `[Report Pothole]` photo upload modal & community submission flow |
+| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.html`, `services/hermes_panel.js` | Node.js MCP server (17 tools), gateway proxy, rate limiter, and resizable Ask Hermes chat UI |
+| `D:\Downloads\GeoLibre\GeoLibre-Web-Source` | Upstream GeoLibre web app source and compiled `apps\geolibre-desktop\dist\` served at `/full/` |
 
-## Start and share the dashboard
+---
 
-### Local only
+## 3. Running & Sharing the Dashboard
 
-Start PostgreSQL if it is stopped. From PowerShell, run the launcher and enter the PostgreSQL password at the prompt. Leave the tab running.
+### Prerequisites & Python Environment
+
+- **Python:** `C:\Users\User\AppData\Local\Programs\Python\Python313\python.exe` (Python 3.13)
+- **Installed Python packages** (see `requirements.txt`):
+  - `psycopg[binary]>=3.2,<4`
+  - `numpy`
+  - `icechunk`, `zarr`, `xarray` *(required for ECMWF AIFS ENS Storm Watch)*
+- **Node.js:** v26+ (for `Start_Hermes_Chat.cjs` and `node --check`)
+- **PostgreSQL + PostGIS:** `127.0.0.1:5432`, database `Selangor Geolibre Dashboard`, user `postgres`
+- **Environment variables** (stored in Windows User Registry `HKCU\Environment` — **NEVER commit to git**):
+  - `PGPASSWORD` — PostgreSQL password
+  - `GEMINI_API_KEY` — Gemini Vision / AI collector filtering key
+  - `X_BEARER_TOKEN` — X API bearer token (optional; pass `--x-demo` to skip X API calls)
+
+### Local Only
 
 ```powershell
 Set-Location 'D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined'
 .\Start_Selangor_Monitoring.cmd
 ```
 
-Open `http://127.0.0.1:8782/full/`. Use `http://127.0.0.1:8781/status.json` to check saved feed times, counts, and the last news check. Start Hermes in a second tab if chat is needed. Local map and data collection can run with the tunnel and Hermes stopped.
+Open `http://127.0.0.1:8782/full/`. Check `http://127.0.0.1:8781/status.json` for feed timestamps and counts.
 
-The dashboard uses Python 3.10 or later with `psycopg` from `requirements.txt`. If the Windows `py` launcher cannot find the right Python, use the Python 3.13 installation used for this project. For a fresh environment, install `requirements.txt` with that same interpreter using `-m pip install -r requirements.txt`.
+### Public Sharing via Cloudflare Quick Tunnel (3 PowerShell Tabs)
 
-```powershell
-$dashboardPython = 'C:\Users\User\AppData\Local\Programs\Python\Python313\python.exe'
-& $dashboardPython .\services\Start_Selangor_Monitoring.py
-```
-
-The full browser dashboard reads the existing build at `GeoLibre-Web-Source\apps\geolibre-desktop\dist\index.html`. If it is missing, build from `GeoLibre-Web-Source` with `npm run build` once dependencies are installed. `SELANGOR_WEB_DIST` can point to a different build directory. The separate `SelangorMonitoring.geolibre` file and `Selangor_Monitoring_Plugin.zip` are for opening the project directly in GeoLibre.
-
-### Public sharing
-
-**Cloudflare tab.** Start the tunnel and copy the HTTPS address it prints.
-
+**Tab 1 — Cloudflare Tunnel:**
 ```powershell
 & 'C:\Program Files (x86)\cloudflared\cloudflared.exe' tunnel --url http://127.0.0.1:8782
 ```
+Copy the `https://<name>.trycloudflare.com` origin it prints. *(Note: if `trycloudflare.com` fails with `DNS_PROBE_FINISHED_NXDOMAIN`, reconnect Cloudflare WARP / enable Cloudflare DNS-over-HTTPS so ISP DNS doesn't drop quick-tunnel subdomains.)*
 
-**Dashboard tab.** If the local launcher is already running, stop it with `Ctrl+C` first. Start it again with the Cloudflare origin. Paste only `https://<name>.trycloudflare.com` at the prompt. The share link gets `/full/` when you open or send it.
-
+**Tab 2 — Dashboard + Collectors:**
 ```powershell
 Set-Location 'D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined'
 $publicUrl = Read-Host 'Paste the Cloudflare HTTPS origin'
 .\Start_Selangor_Monitoring.cmd --public-base $publicUrl
 ```
 
-**Hermes tab.** Run this for chat on either the local or shared dashboard. It requires Node.js and the native Hermes CLI on `PATH`. On a first launch, follow the model sign-in prompts. To change the model later, add `--configure-model`.
-
+**Tab 3 — Ask Hermes Chat (optional):**
 ```powershell
 Set-Location 'D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined'
 node .\services\Start_Hermes_Chat.cjs
 ```
 
-Share `https://<name>.trycloudflare.com/full/`. A redirect to `/full/index.html` with a project URL in the query string is expected. Check the link on a phone using mobile data and look for the **Selangor Monitoring** project, station layers, and a working chat reply. Keep the relevant tabs open and the host laptop awake and online. Press `Ctrl+C` in each tab you want to stop.
+Share `https://<name>.trycloudflare.com/full/`.
+
+### Ports
 
 | Port | Service |
 | --- | --- |
-| `5432` | Local PostgreSQL |
-| `8781` | Local monitoring API, status page, and local news refresh |
-| `8782` | Browser dashboard and the only target for the public tunnel |
+| `5432` | Local PostgreSQL / PostGIS |
+| `8781` | Local monitoring API, status page, and Hermes MCP data backend |
+| `8782` | Public/browser GeoLibre dashboard (only target for `cloudflared`) |
 | `8643` | Local Hermes gateway |
-| `8773` | Separate X pilot status page and map feeds |
 
-## Data and storage
+---
 
-The database defaults to `Selangor Geolibre Dashboard` on `127.0.0.1:5432` with user `postgres`. `JPS_PILOT_DATABASE_URL` overrides the connection. The launcher initializes PostGIS and the `selangor_monitoring` schema in the existing database.
+## 4. Key HTTP Endpoints (`monitoring_http.py`)
 
-| Table | What it holds |
+| Route | Purpose |
 | --- | --- |
-| `selangor_monitoring.feed_state` | Latest saved feed snapshots, collection times, and the persisted `x_flood_state` daily X budget/cursor ledger |
-| `selangor_monitoring.jps_records` | Station readings and events, including station codes, JPS measurement times, first collection times, and coordinates where available |
-| `selangor_monitoring.flood_reports` | Saved online news, keyed by article URL, with publication times, place matches, and geometry where available |
-| `selangor_monitoring.x_flood_reports` | Archived X (Social Media) flood posts, keyed by X `post_id`, with language (`en`/`ms`/`zh`/`mixed`), cleaned excerpt, linked source URL, place matches, and PostGIS geometry |
+| `/full/` | Full GeoLibre web dashboard with injected UI scripts and `1024px` mobile viewport |
+| `/full/project.geolibre.json` | Dynamic hosted GeoLibre project pointing to current origin's map feeds |
+| `/full/api/storm-watch?scenario=p50\|p90&refresh=0\|1` | 48h ECMWF AIFS ENS + METMalaysia warnings payload (gzipped) |
+| `/full/api/live-rain-runoff?metric=1h\|today&min_mm=11&count_only=0\|1` | Live JPS raining-gauge 30m DEM runoff basins, flow lines, gauge pins & badge counts (gzipped) |
+| `/full/api/simulate-rain?spots=lon,lat,rain;...&wetness=live&horizon=3` | Multi-spot interactive 30m DEM rainfall simulator (gzipped) |
+| `/full/api/elevation?lon=...&lat=...` | Bilinearly interpolated 30m Copernicus elevation + zone name |
+| `/full/selangor-dem.png` | Pre-rendered Selangor-clipped 3D hillshade elevation PNG |
+| `/map/flood-forecast-districts.geojson?horizon=0\|1\|3\|6` | 1–6h Flood Risk Forecast terrain contours (gzipped) |
+| `/map/flood-forecast-stations.geojson?horizon=0\|1\|3\|6` | Active/rising JPS river forecast markers (gzipped) |
+| `/map/<feed>.geojson`, `/map/flood-news*.geojson`, `/map/x-flood*.geojson`, `/map/potholes.geojson` | Live JPS, news, X social, and pothole GeoJSON layers |
+| `/full/potholes/report` (`POST`) & `/full/potholes/photo/<id>` (`GET`) | Community pothole photo submission (Gemini Vision verified) & photo serving |
+| `/full/hermes/chat` (`POST`) | Browser chat proxy to local Hermes gateway (12 req/min, 2 concurrent, max 1,500 chars) |
 
-The JPS collector runs about every five minutes. Repeated polls of the same reading keep a single history record. The news collector checks about every 15 minutes and archives articles by URL. Map pins display for up to seven days and area outlines for up to 72 hours. Older saved reports remain available in the database. Initial setup can import `public.jps_river_readings` from the earlier river pilot and the existing news cache.
+---
 
-JPS measurement time and dashboard collection time are separate. The district summary flags readings older than 90 minutes, future-dated timestamps, unavailable gauges, and rainfall totals that conflict. Thresholds belong to each gauge. The water-level ranking reports measured levels and coverage. Flood severity should be interpreted using each gauge's own alert, warning, and danger thresholds.
+## 5. Database Schema (`selangor_monitoring`)
 
-To verify saved readings in pgAdmin, open the Query Tool for the dashboard database and run this read-only query.
+Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 
-```sql
-SELECT station_name,
-       station_code,
-       observed_at AT TIME ZONE 'Asia/Kuala_Lumpur' AS measured_myt,
-       payload ->> 'waterLevel' AS water_level_m,
-       first_collected_at
-FROM selangor_monitoring.jps_records
-WHERE feed = 'water' AND upper(station_code) = 'BKLG0002L'
-ORDER BY observed_at DESC NULLS LAST
-LIMIT 5;
-```
-
-## Ask Hermes
-
-The browser chat sends a request to the dashboard, which forwards it to the local Hermes gateway. Hermes uses its read-only `selangor_monitoring` MCP tools to query the local API on `8781`. The API reads PostgreSQL. The checked-in `Start_Hermes_Chat.cjs` is the launcher for all **14 tools**. The older optional `hermes_monitoring_mcp.py` setup exposes two tools.
-
-| Tool | What it does |
+| Table | Purpose |
 | --- | --- |
-| `find_jps_stations` | Finds station names and codes by partial name, code, or district. |
-| `station_history` | Retrieves saved readings or events for an exact station name or code. For water levels it also returns the change from the oldest to the newest reading in the result. |
-| `water_level_ranking` | Ranks stations by the median of their daily median raw water levels in metres. Defaults to 30 Malaysia calendar days including today, requires readings on at least three days, and returns actual coverage. |
-| `threshold_exceedance_ranking` | Ranks water-level stations statewide (or per district) by how often they reached or exceeded their own Alert, Warning, or Danger thresholds over 1–366 days (default 30), grouping co-located legacy/`(F2)` gauges and returning a **Visualize on map** button. |
-| `rainfall_ranking` | Ranks the wettest current JPS rain gauges and districts statewide (or per district) for the last hour or since midnight, grouping co-located sites and returning a **Visualize on map** button. |
-| `water_alerts_overview` | Lists all current river gauges statewide (or per district) at or above Alert, Warning, or Danger, returning a **Visualize on map** button. |
-| `flood_reports` | Retrieves saved online flood news by publication time, with source links. |
-| `social_flood_reports` | Retrieves archived unverified X social-media flood posts filtered by place, language (`en`/`ms`/`zh`/`mixed`), or time range, preserving original X links. |
-| `district_overview` | Summarizes the latest saved river levels, rainfall, telemetry alerts, and data freshness for one district, Kuala Lumpur, or Putrajaya. |
-| `threshold_history` | Finds observed episodes at or above a gauge's own alert, warning, or danger level over a window of up to seven days. |
-| `compare_station_readings` | Compares readings for two to five water-level or rainfall stations in shared Malaysia-time intervals, with gaps shown. |
-| `search_flood_reports` | Looks up saved news tagged with the specified place name or alias. |
-| `show_jps_station_on_map` | Resolves a station code so the chat can show a **Show on map** button that opens the station panel and zooms to the gauge. |
-| `visualize_on_map` | Builds a **Visualize on map** button to highlight top rainfall, active water alerts, specific station codes, or focus a district with selected layers (`rain`, `water`, `news`, `social`, `cameras`, `forecast`). |
+| `selangor_monitoring.feed_state` | Latest saved JPS feed snapshots, collection timestamps, and persisted `x_flood_state` / `pothole_state` collector cursors & daily budget ledgers |
+| `selangor_monitoring.jps_records` | Historical JPS river, rain, alert, siren, and territory readings with `observed_at`, `first_collected_at`, `payload` (jsonb), and `geom` (Point, 4326) |
+| `selangor_monitoring.flood_reports` | Archived online news reports keyed by URL, with place matches and GeometryCollection |
+| `selangor_monitoring.x_flood_reports` | Archived multilingual X flood posts (`en`/`ms`/`zh`/`mixed`) keyed by `post_id` |
+| `selangor_monitoring.pothole_reports` | X and community pothole reports with `severity`, `verification_status`, `ai_confidence`, `ai_reason`, and uploaded `photo_bytes` |
 
-The gateway uses `%LOCALAPPDATA%\SelangorDashboard\Hermes` for its profile and private key. The demo used the Nous provider with `upstage/solar-mini-4-5:free`. The model selection lives in the profile and can change independently of the dashboard code.
+---
 
-The dashboard accepts **12 chat requests per rolling minute** and **two simultaneous requests**, shared by all visitors. The earlier **120-per-24-hour cap was removed**. Each question can be up to **1,500 characters**, and the request can carry the previous four exchanges. These are dashboard limits. The model provider controls token usage, billing, and any provider limits. A single visitor question can use multiple model requests while Hermes calls its tools. Refreshing the page starts a new chat on that page and the shared rate limit continues on the server.
+## 6. Ask Hermes MCP Tools (17 Total in `Start_Hermes_Chat.cjs`)
 
-### Demo prompt
-
-> Based on the latest saved JPS data, which stations in Klang had the highest rainfall in the last hour, and were any current river gauges at or above their own alert threshold? Show the last five water-level readings for Taman Sri Muda in Malaysia time, summarize the trend, and add a Show on map button. Flag any stale or unavailable readings.
-
-On 7 December the demo returned Klang rainfall and gauge status, separated an earlier Pekan Meru telemetry alert from current readings, and produced a map button for Taman Sri Muda (`BKLG0002L`). The history showed a rise from `0.64 m` at `15:00 MYT` to `1.09 m` at `16:00 MYT`. The map popup showed the `15:45` reading of `0.95 m`. Compare measurement times when checking the chat against the map, since the two can reflect different saved snapshots. Judge response accuracy against the tool result and its timestamps.
-
-## Troubleshooting
-
-| Symptom | What to check |
+| Tool | Purpose |
 | --- | --- |
-| Launcher reports `WinError 10048` | Another process is already listening on a dashboard port. Stop the older dashboard tab and start one copy. |
-| Public link shows **Bad Gateway** | Open `http://127.0.0.1:8782/full/` on the host. If it fails, check the dashboard tab and PostgreSQL first. If it works locally, check that `cloudflared` is still running and points to `8782`. |
-| Shared link shows an untitled globe or no layers | Open the clean `/full/` link. Check the dashboard was started with the exact current HTTPS origin and try a hard refresh or a private window. Check `https://<name>.trycloudflare.com/full/project.geolibre.json` loads. The runtime startup script also restores the project URL when the cached app shell opens without it. |
-| Old link stops working | Check the address in the Cloudflare tab. A dashboard-only restart can reuse the running tunnel. If the Quick Tunnel was restarted, use its new origin in the launcher and share the new `/full/` link. |
-| Chat is unavailable or lists fewer than 14 tools | Restart the dedicated Node Hermes launcher and look for **Tools discovered: 14**. Leave the tab running after the gateway banner. Refresh `/full/` and send one test question. Restart the dashboard too if its Python chat or query code changed. |
-| Chat says it is busy or has reached its limit | Check current traffic and retry after a short wait. Two in-flight requests or 12 accepted requests in a minute can trigger this response. |
-| Station history is empty | Use `find_jps_stations` or a known code such as `BKLG0002L`, check the metric and date range, and verify the latest JPS batch and stored history. District or partial names belong in station discovery. |
+| `find_jps_stations` | Find station names/codes by partial name, code, or district |
+| `station_history` | Historical readings/trends for an exact station code/name |
+| `water_level_ranking` | Rank stations by median daily water levels (default 30d) |
+| `threshold_exceedance_ranking` | Rank stations by Alert/Warning/Danger exceedance frequency (1–366d) + Visualize button |
+| `rainfall_ranking` | Wettest current JPS rain gauges & districts (1h / today) + Visualize button |
+| `water_alerts_overview` | All current river gauges at Alert/Warning/Danger + Visualize button |
+| `flood_reports` | Saved online flood news by publication time |
+| `social_flood_reports` | Archived unverified X flood posts by place/language/time |
+| `pothole_reports` | Saved AI-verified & community pothole reports by district/severity |
+| `district_overview` | Latest river levels, rainfall, telemetry alerts & freshness for one district |
+| `threshold_history` | Observed Alert/Warning/Danger episodes over up to 7 days |
+| `compare_station_readings` | Side-by-side comparison of 2–5 water or rain stations in MYT |
+| `search_flood_reports` | Search archived news by place name or alias |
+| `show_jps_station_on_map` | Emit clickable **Show on map** button zooming to a station |
+| `visualize_on_map` | Emit clickable **Visualize on map** button toggling layers, callouts & district focus |
+| `flood_risk_forecast` | Query the 1–6h hybrid JPS + ML flood risk forecast |
+| `storm_watch_48h` | Query the 48h ECMWF AIFS ENS AI Storm Watch + METMalaysia warnings |
 
-## X Social Media News (integrated)
+---
 
-Automatic multilingual X collection is now integrated directly into the active PostGIS dashboard (`services/X_Flood_Collector.py` and `services/X_Flood_Queries.json`) and toggled via the **Social Media News** button next to **Flood news** (ON by default, purple/indigo pins for 7 days and dashed outlines for 72 hours, with no manual Refresh X button).
+## 7. Known Technical Quirks & Important Conventions
 
-- **8 search groups (EN / BM / ZH):** 6 English/Malay Selangor region groups + 2 Chinese Selangor region groups, all within X's 512-character query limit.
-- **Automatic hourly schedule & budget guardrails:** Checks every **60 minutes** with a hard cap of **100 returned posts per Malaysia day** (released in 4 cumulative waves of 25 at `00:00`, `06:00`, `12:00`, `18:00` MYT; max ~US$0.50/day). State (`last_check`, daily `used` count, and per-group `start_time` / `next_token`) is persisted in PostgreSQL `feed_state` (`x_flood_state`), so irregular restarts never double-fetch or reset the daily cap.
-- **Live mode:** Set `X_BEARER_TOKEN` in your Windows user environment (or pass `--x-prompt` to `Start_Selangor_Monitoring.cmd`).
-- **Demo mode (0 API calls):** Pass `--x-demo` to `Start_Selangor_Monitoring.cmd` to preview 4 simulated EN/BM/ZH posts in memory without writing to `x_flood_reports`.
-- **Standalone legacy pilot:** `Selangor_X_Flood_Pilot_Manual` remains untouched as a separate reference.
+1. **MapLibre Layer Ordering (CRITICAL):**
+   - `selangor-storm-watch-fill`, `selangor-storm-watch-outline`, and `selangor-storm-watch-wind` **must** be inserted strictly **below** `layer-selangor-state-mask` so contours and wind arrows clip cleanly to Selangor's exact border on the very first frame.
+   - `selangor-copernicus-dem-layer` **must** stay below Storm Watch, Live Rain Runoff, Simulate Rain, and Flood Forecast layers (managed via `findInsertBeforeId` in `dem_control.js`).
+2. **Marching Squares Winding & Dry Holes (`_trace_mask_polygons`):**
+   - Outer boundaries have negative shoelace area (`< 0`); interior dry holes have positive shoelace area (`> 0`). Always pass rings through `rings_to_geojson_geometry` (`selangor_dem.py`) or `_rings_to_geometry` (`storm_watch.py`) so dry pockets/hills are cut out as RFC 7946 holes instead of double-filling and glowing twice as bright!
+3. **DEM Subgrid Parity (`selangor_dem.py`):**
+   - Always snap `r_start` and `c_start` to multiples of `stride` (`(r_start // stride) * stride`) so changing rain sliders or thresholds never flips subsampling parity.
+4. **Git Push on Windows:**
+   - Local `.git/config` uses `schannel`, which can throw `SEC_E_UNTRUSTED_ROOT` on this machine. Push cleanly with:
+     ```powershell
+     git -c http.sslBackend=openssl push origin main
+     ```
+5. **Frontend vs. Backend Reload:**
+   - Editing `.js` UI files under `services/` (`storm_watch_ui.js`, `live_runoff_ui.js`, `forecast_bar.js`, `dem_control.js`) only requires a browser hard refresh (`Ctrl + Shift + R`).
+   - Editing `.py` backend files requires restarting `Start_Selangor_Monitoring.cmd`.
+6. **Runtime Cache Excluded from Git:**
+   - `services/storm_watch_cache.json` (~2.1 MB) is auto-generated and refreshed every 45 min; it is `.gitignore`d and should never be committed.
 
-## Files to edit for future changes
+---
 
-Paths in this table are relative to the active PostGIS dashboard folder.
+## 8. Roadmap & Pending Next Steps
 
-| Files | Responsibility |
-| --- | --- |
-| `services/Start_Selangor_Monitoring.py`, `services/monitoring_http.py` | Startup, collection workers, routes, and public project loading |
-| `services/monitoring_schema.sql`, `services/monitoring_store.py`, `services/monitoring_queries.py` | Database schema, storage, station history and summaries |
-| `services/Flood_News_Collector.py`, `services/Flood_News_Places.json`, `services/Flood_News_Areas.geojson` | Website news collection, place matching, and map geometry |
-| `services/X_Flood_Collector.py`, `services/X_Flood_Queries.json` | Automatic hourly multilingual (EN/BM/ZH) X collector, budget ledger, and purple social GeoJSON feeds |
-| `services/hosted_map.py`, `services/dashboard_startup.js`, `SelangorMonitoring.geolibre` | Map layers, saved project, and opening `/full/` with the project loaded |
-| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.js` | 14 MCP tools, gateway profile, chat request limits/instructions, and chat + Visualize on map UI |
-
-This handoff was checked against the launchers, source files, available web build, and the demo shared in the chat. The database, live X API, and public tunnel were not rerun for this handoff.
+1. **Google WeatherNext 3 Integration (`storm_watch.py`):**
+   - The user has submitted Google DeepMind's **WeatherNext 3 Data Request Form** (`developers.google.com/weathernext`) for free research/pre-computed access (`0.1°` / ~10 km resolution, hourly updates — ~2.5× sharper than ECMWF AIFS's `0.25°` / 6-hourly feed).
+   - Once approval arrives, add a `'weathernext3'` provider inside `services/storm_watch.py` returning the exact same `timeline` + `frames` payload format (zero UI rewrite needed; adjust the `0.1°` local burst downscaling factor from `1.7x–2.5x` down to `~1.15x–1.5x` since `0.1°` averages over a much smaller ~10 km square).
+2. **Real-World Validation & Calibration:**
+   - Continue comparing `Storm Watch (AI)` predictions and `Live Rain Runoff` basins against actual Selangor afternoon rainstorms and JPS gauge peaks to fine-tune thresholds and document accuracy for supervisor review (Dr. Chua).
+3. **Optional Future Enhancements:**
+   - Add a `storm_watch` historical verification log (forecast vs. observed JPS rain) for academic evaluation.
+   - Explore adding drainage/retention-pond vectors or river cross-section data if JPS provides them to improve urban runoff realism beyond bare-earth 30m DEM terrain.

@@ -1,0 +1,1080 @@
+// Toggleable 48-hour AI Ensemble Storm Watch (ECMWF AIFS ENS 51 members via dynamical.org
+// + live official METMalaysia warnings + one-click 30m Copernicus DEM terrain runoff preview).
+(() => {
+  if (document.getElementById('selangor-storm-watch-ui')) return;
+
+  const SW_SOURCE_ID = 'selangor-storm-watch-src';
+  const SW_FILL_LAYER_ID = 'selangor-storm-watch-fill';
+  const SW_OUTLINE_LAYER_ID = 'selangor-storm-watch-outline';
+  const SW_WIND_LAYER_ID = 'selangor-storm-watch-wind';
+  const SW_DEM_SRC_ID = 'selangor-storm-watch-dem-src';
+  const SW_DEM_FILL_ID = 'selangor-storm-watch-dem-fill';
+  const SW_DEM_FLOW_ID = 'selangor-storm-watch-dem-flow';
+  const SW_DEM_PIN_ID = 'selangor-storm-watch-dem-pin';
+
+  const style = document.createElement('style');
+  style.id = 'selangor-storm-watch-style';
+  style.textContent = `
+    #selangor-storm-watch-ui {
+      position: fixed;
+      z-index: 998;
+      bottom: max(2.25rem, env(safe-area-inset-bottom));
+      right: 26.5rem;
+      display: flex;
+      align-items: center;
+      pointer-events: none;
+    }
+    #selangor-storm-watch-ui > * { pointer-events: auto; }
+    #selangor-storm-watch-toggle {
+      border: 1px solid #4f46e5;
+      border-radius: .45rem;
+      background: #171d3a;
+      color: #e0e7ff;
+      padding: .36rem .68rem;
+      cursor: pointer;
+      font: 12px/1.45 system-ui, -apple-system, sans-serif;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+    #selangor-storm-watch-toggle:hover {
+      background: #232d5c;
+      border-color: #818cf8;
+    }
+    #selangor-storm-watch-toggle[aria-pressed="true"] {
+      background: #4f46e5;
+      border-color: #a5b4fc;
+      color: #ffffff;
+      box-shadow: 0 0 14px rgba(99, 102, 241, 0.48);
+    }
+    #selangor-storm-watch-card[hidden],
+    #selangor-storm-watch-bar[hidden],
+    #selangor-storm-watch-tip[hidden] { display: none !important; }
+    #selangor-storm-watch-tip {
+      position: fixed;
+      z-index: 1005;
+      max-width: 17.5rem;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(129, 140, 248, 0.55);
+      background: rgba(11, 18, 32, 0.96);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
+      color: #e2e8f0;
+      font: 11px/1.45 system-ui, -apple-system, sans-serif;
+      pointer-events: none;
+    }
+    #selangor-storm-watch-tip.pinned { pointer-events: auto; }
+    .sw-tip-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+    .sw-tip-head strong { color: #f8fafc; font-size: 11.5px; }
+    .sw-tip-close {
+      border: none;
+      background: transparent;
+      color: #94a3b8;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      padding: 0 2px;
+    }
+    .sw-tip-close:hover { color: #ffffff; }
+    .sw-tip-note {
+      margin-top: 4px;
+      padding-top: 4px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      font-size: 9.8px;
+      color: #94a3b8;
+    }
+    #selangor-storm-watch-card {
+      position: fixed;
+      left: 14px;
+      bottom: max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem));
+      z-index: 996;
+      width: min(23.5rem, calc(100vw - 28px));
+      padding: 10px 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(129, 140, 248, 0.36);
+      background: rgba(13, 20, 34, 0.94);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
+      color: #e2e8f0;
+      font: 11.5px/1.4 system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .sw-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    .sw-head:active { cursor: grabbing; }
+    .sw-grip {
+      color: #64748b;
+      margin-right: 4px;
+      font-size: 12px;
+      letter-spacing: -1px;
+    }
+    .sw-title {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+    .sw-title strong { font-size: 12.5px; color: #f8fafc; letter-spacing: 0.01em; }
+    .sw-sub { font-size: 10px; color: #94a3b8; }
+    .sw-head-actions { display: flex; gap: 4px; }
+    .sw-head-actions button {
+      border: 1px solid #334155;
+      border-radius: 5px;
+      background: #1e293b;
+      color: #cbd5e1;
+      padding: 2px 7px;
+      font: 10.5px/1.3 system-ui, sans-serif;
+      cursor: pointer;
+    }
+    .sw-head-actions button:hover { border-color: #818cf8; color: #ffffff; }
+    .sw-warning {
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      background: rgba(120, 53, 15, 0.38);
+      color: #fef3c7;
+      font-size: 10.5px;
+      line-height: 1.35;
+    }
+    .sw-warning strong { color: #fcd34d; }
+    .sw-scenario {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      background: rgba(15, 23, 42, 0.85);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid #29384d;
+    }
+    .sw-scenario button {
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: #94a3b8;
+      padding: 4px 6px;
+      font: 11px/1.3 system-ui, sans-serif;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .sw-scenario button[aria-pressed="true"] {
+      background: #2563eb;
+      border-color: #60a5fa;
+      color: #ffffff;
+    }
+    .sw-scenario button[data-scenario="p90"][aria-pressed="true"] {
+      background: #c2410c;
+      border-color: #fb923c;
+    }
+    .sw-chart-wrap {
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid #263549;
+      border-radius: 8px;
+      padding: 6px 8px 4px;
+    }
+    .sw-chart-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 10px;
+      color: #94a3b8;
+      margin-bottom: 3px;
+    }
+    .sw-chart-head strong { color: #e2e8f0; font-size: 10.5px; }
+    .sw-svg { width: 100%; height: 84px; display: block; overflow: visible; }
+    .sw-bar-hit { cursor: pointer; }
+    .sw-readout {
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid #334155;
+      font-size: 11px;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+    .sw-readout strong { color: #f8fafc; }
+    .sw-cat-Dry { color: #94a3b8 !important; }
+    .sw-cat-Light { color: #38bdf8 !important; }
+    .sw-cat-Moderate { color: #facc15 !important; }
+    .sw-cat-Heavy { color: #fb923c !important; }
+    .sw-cat-Very { color: #f87171 !important; }
+    .sw-scale-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .sw-scale {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      font-size: 9.5px;
+      color: #94a3b8;
+      text-align: center;
+    }
+    .sw-wind-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      color: #cbd5e1;
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .sw-wind-toggle input { accent-color: #818cf8; cursor: pointer; margin: 0; }
+    .sw-scale-bar {
+      height: 5px;
+      border-radius: 999px;
+      margin-bottom: 2px;
+    }
+    .sw-scale-sub {
+      display: block;
+      font-size: 8.5px;
+      color: #64748b;
+      line-height: 1.15;
+    }
+    .sw-foot {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .sw-dem-btn {
+      flex: 1;
+      border: 1px solid #2b7a6f;
+      border-radius: 7px;
+      background: #102a29;
+      color: #ccfbf1;
+      padding: 5px 8px;
+      font: 11px/1.3 system-ui, sans-serif;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sw-dem-btn:hover { background: #16403d; border-color: #5eead4; }
+    .sw-dem-btn[aria-pressed="true"] {
+      background: #0f766e;
+      border-color: #5eead4;
+      color: #ffffff;
+    }
+    .sw-meta {
+      font-size: 9.5px;
+      color: #64748b;
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    #selangor-storm-watch-bar {
+      position: fixed;
+      left: max(18.5rem, 35%);
+      bottom: max(2.25rem, env(safe-area-inset-bottom));
+      transform: translateX(-50%);
+      z-index: 43;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 10px;
+      border: 1px solid rgba(129, 140, 248, 0.45);
+      background: rgba(13, 20, 34, 0.94);
+      backdrop-filter: blur(8px);
+      color: #e2e8f0;
+      font: 11px/1.3 system-ui, -apple-system, sans-serif;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+      white-space: nowrap;
+      max-width: calc(100vw - 24px);
+    }
+    #selangor-storm-watch-bar button {
+      border: 1px solid #3c4d66;
+      border-radius: 6px;
+      background: #1c283d;
+      color: #dbeafe;
+      font: inherit;
+      font-weight: 600;
+      padding: 3px 8px;
+      cursor: pointer;
+    }
+    #selangor-storm-watch-bar button:hover { background: #283a59; border-color: #818cf8; }
+    #selangor-storm-watch-bar button.sw-play {
+      width: 28px;
+      padding: 3px 0;
+      text-align: center;
+      background: #312e81;
+      border-color: #818cf8;
+      color: #ffffff;
+    }
+    #selangor-storm-watch-bar button[aria-pressed="true"] {
+      background: #4f46e5;
+      border-color: #a5b4fc;
+      color: #ffffff;
+    }
+    #selangor-storm-watch-bar input[type="range"] {
+      width: 82px;
+      accent-color: #6366f1;
+      cursor: pointer;
+    }
+    .sw-bar-time {
+      color: #c7d2fe;
+      font-size: 10.5px;
+      font-weight: 600;
+      min-width: 96px;
+      text-align: right;
+    }
+    @media (max-width: 900px) {
+      #selangor-storm-watch-card { left: 10px; bottom: 105px; }
+      #selangor-storm-watch-bar { bottom: 56px; padding: 5px 8px; }
+      #selangor-storm-watch-bar input[type="range"] { width: 70px; }
+      .sw-bar-time { display: none; }
+    }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+
+  // Bottom-right dock button (aligned automatically alongside DEM / Pothole / Hermes).
+  const root = document.createElement('div');
+  root.id = 'selangor-storm-watch-ui';
+  const toggleBtn = document.createElement('button');
+  toggleBtn.id = 'selangor-storm-watch-toggle';
+  toggleBtn.type = 'button';
+  toggleBtn.textContent = 'Storm Watch (AI)';
+  toggleBtn.title = '48-hour AI Ensemble Storm Watch (ECMWF AIFS ENS 51 members + METMalaysia warnings)';
+  toggleBtn.setAttribute('aria-pressed', 'false');
+  root.appendChild(toggleBtn);
+
+  // Left floating Storm Watch card.
+  const card = document.createElement('div');
+  card.id = 'selangor-storm-watch-card';
+  card.hidden = true;
+  card.innerHTML = `
+    <div class="sw-head" title="Drag to move Storm Watch panel">
+      <div class="sw-title">
+        <strong><span class="sw-grip" aria-hidden="true">⋮⋮</span>Storm Watch · 48h AI Ensemble</strong>
+        <span class="sw-sub" data-sw-model>ECMWF AIFS ENS (51 members · 0.25°)</span>
+      </div>
+      <div class="sw-head-actions">
+        <button type="button" data-sw-refresh title="Refresh latest ensemble run">↻</button>
+        <button type="button" data-sw-close>Close</button>
+      </div>
+    </div>
+    <div class="sw-warning" data-sw-warning hidden></div>
+    <div class="sw-scenario" role="group" aria-label="Ensemble scenario">
+      <button type="button" data-scenario="p50" aria-pressed="true">Likely (p50)</button>
+      <button type="button" data-scenario="p90" aria-pressed="false">Worst-Case (p90)</button>
+    </div>
+    <div class="sw-chart-wrap">
+      <div class="sw-chart-head">
+        <strong>Selangor Peak Rain (mm / 6h)</strong>
+        <span data-sw-band-note>Shaded: p10–p90 spread</span>
+      </div>
+      <svg class="sw-svg" viewBox="0 0 320 84" data-sw-svg></svg>
+    </div>
+    <div class="sw-readout" data-sw-readout>Loading 51-member ECMWF AI ensemble for Selangor…</div>
+    <div class="sw-scale-row">
+      <div class="sw-scale" title="Aligned to official JPS Malaysia local rain-gauge intensity (mm/hr)">
+        <div><div class="sw-scale-bar" style="background:#38bdf8;"></div>Light<span class="sw-scale-sub">1–10/h</span></div>
+        <div><div class="sw-scale-bar" style="background:#facc15;"></div>Mod<span class="sw-scale-sub">11–30/h</span></div>
+        <div><div class="sw-scale-bar" style="background:#fb923c;"></div>Heavy<span class="sw-scale-sub">31–60/h</span></div>
+        <div><div class="sw-scale-bar" style="background:#ef4444;"></div>V.Heavy<span class="sw-scale-sub">&gt;60/h</span></div>
+      </div>
+      <label class="sw-wind-toggle" title="Toggle 10m surface wind direction arrows (3h forecast)">
+        <input type="checkbox" checked data-sw-wind-chk>
+        <span>→ Wind</span>
+      </label>
+    </div>
+    <div class="sw-foot">
+      <button type="button" class="sw-dem-btn" data-sw-dem aria-pressed="false">Preview Peak on 30m DEM Terrain</button>
+    </div>
+    <div class="sw-meta">
+      <span data-sw-init>Run: —</span>
+      <span>Free open data · dynamical.org</span>
+    </div>
+  `;
+
+  // Bottom timeline playback bar.
+  const bar = document.createElement('div');
+  bar.id = 'selangor-storm-watch-bar';
+  bar.hidden = true;
+  bar.innerHTML = `
+    <button type="button" class="sw-play" data-sw-play aria-pressed="false" title="Animate 48h incoming rain">▶</button>
+    <div data-sw-jumps style="display:flex;gap:4px;"></div>
+    <input type="range" min="0" max="15" step="1" value="0" data-sw-slider aria-label="Storm Watch forecast step">
+    <span class="sw-bar-time" data-sw-time>—</span>
+  `;
+
+  // Hover / tap tooltip attached to the forecast peak pinpoint on the map.
+  const tip = document.createElement('div');
+  tip.id = 'selangor-storm-watch-tip';
+  tip.hidden = true;
+
+  (document.body || document.documentElement).append(root, card, bar, tip);
+
+  const modelEl = card.querySelector('[data-sw-model]');
+  const warningEl = card.querySelector('[data-sw-warning]');
+  const svgEl = card.querySelector('[data-sw-svg]');
+  const readoutEl = card.querySelector('[data-sw-readout]');
+  const initEl = card.querySelector('[data-sw-init]');
+  const demBtn = card.querySelector('[data-sw-dem]');
+  const windChk = card.querySelector('[data-sw-wind-chk]');
+  const refreshBtn = card.querySelector('[data-sw-refresh]');
+  const closeBtn = card.querySelector('[data-sw-close]');
+  const scenarioBtns = Array.from(card.querySelectorAll('[data-scenario]'));
+
+  const playBtn = bar.querySelector('[data-sw-play]');
+  const jumpsHost = bar.querySelector('[data-sw-jumps]');
+  const stepSlider = bar.querySelector('[data-sw-slider]');
+  const timeEl = bar.querySelector('[data-sw-time]');
+
+  let enabled = false;
+  let showWind = true;
+  let scenario = 'p50';
+  let stepIdx = 0;
+  let payloadByScenario = { p50: null, p90: null };
+  let playTimer = null;
+  let demPreviewOn = false;
+  let lastDemGeoJson = null;
+  let mapBound = null;
+  let tipPinned = false;
+  let tipHovering = false;
+  let customCardPos = null; // { left, top } once user drags the card
+  const POS_STORAGE_KEY = 'selangor_storm_watch_card_pos_v1';
+
+  function clampCardPos(left, top) {
+    const rect = card.getBoundingClientRect();
+    const w = rect.width || 340;
+    const h = rect.height || 360;
+    const margin = 8;
+    const maxL = Math.max(margin, window.innerWidth - w - margin);
+    const maxT = Math.max(margin, window.innerHeight - h - margin);
+    return {
+      left: Math.round(Math.min(maxL, Math.max(margin, left))),
+      top: Math.round(Math.min(maxT, Math.max(margin, top))),
+    };
+  }
+
+  function applyCardPos(pos) {
+    if (!pos) return;
+    const clamped = clampCardPos(pos.left, pos.top);
+    customCardPos = clamped;
+    card.style.left = `${clamped.left}px`;
+    card.style.top = `${clamped.top}px`;
+    card.style.bottom = 'auto';
+    card.style.right = 'auto';
+  }
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(POS_STORAGE_KEY) || 'null');
+    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+      customCardPos = saved;
+    }
+  } catch {}
+
+  const cardHead = card.querySelector('.sw-head');
+  if (cardHead) {
+    let dragging = false;
+    let dragOffX = 0;
+    let dragOffY = 0;
+    cardHead.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0 || ev.target.closest('button')) return;
+      const rect = card.getBoundingClientRect();
+      dragging = true;
+      dragOffX = ev.clientX - rect.left;
+      dragOffY = ev.clientY - rect.top;
+      cardHead.setPointerCapture?.(ev.pointerId);
+      ev.preventDefault();
+    });
+    cardHead.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      applyCardPos({ left: ev.clientX - dragOffX, top: ev.clientY - dragOffY });
+    });
+    const endDrag = (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      try { cardHead.releasePointerCapture?.(ev.pointerId); } catch {}
+      if (customCardPos) {
+        try { localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(customCardPos)); } catch {}
+      }
+    };
+    cardHead.addEventListener('pointerup', endDrag);
+    cardHead.addEventListener('pointercancel', endDrag);
+  }
+
+  function getMap() {
+    return window.__selangorDashboardViz?.getMap?.() || null;
+  }
+
+  function findStormInsertBefore(map) {
+    // Place Storm Watch strictly below selangor-state-mask so rain & wind arrows are
+    // cleanly clipped to Selangor's exact border from the very first frame (no bleed outside!).
+    const layers = map?.getStyle?.()?.layers || [];
+    const prefixes = [
+      'layer-selangor-state-mask',
+      'selangor-live-runoff-fill',
+      'selangor-rain-sim-fill',
+      'layer-selangor-flood-forecast-districts',
+      'layer-selangor-jps-rivers',
+    ];
+    for (const pref of prefixes) {
+      const hit = layers.find((l) => l.id && l.id.startsWith(pref));
+      if (hit) return hit.id;
+    }
+    return undefined;
+  }
+
+  function findInsertBefore(map) {
+    const layers = map?.getStyle?.()?.layers || [];
+    const prefixes = [
+      'selangor-live-runoff-fill',
+      'selangor-rain-sim-fill',
+      'layer-selangor-flood-forecast-districts',
+      'layer-selangor-jps-rivers',
+      'layer-selangor-district-boundaries',
+      'layer-selangor-jps-rain',
+      'layer-selangor-jps-water',
+    ];
+    for (const pref of prefixes) {
+      const hit = layers.find((l) => l.id && l.id.startsWith(pref));
+      if (hit) return hit.id;
+    }
+    return undefined;
+  }
+
+  function hidePeakTip() {
+    tipPinned = false;
+    tipHovering = false;
+    tip.hidden = true;
+    tip.classList.remove('pinned');
+  }
+
+  function showPeakTip(lngLat, pinned = false) {
+    const map = getMap();
+    const data = payloadByScenario[scenario];
+    const t = data?.timeline?.[stepIdx];
+    if (!map || !t) return;
+    const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
+    const mm6 = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+    if (mm6 < 2.5) {
+      hidePeakTip();
+      return;
+    }
+    const est1h = scenario === 'p90' ? t.p90_est_1h : t.p50_est_1h;
+    const cat = scenario === 'p90' ? t.p90_category : t.p50_category;
+    const catClass = 'sw-cat-' + cat.split(' ')[0];
+    const agree = scenario === 'p90'
+      ? `${t.agree_heavy_pct}% of ${data.ensemble_members} AI members ≥ Heavy`
+      : `${t.agree_mod_pct}% of ${data.ensemble_members} AI members agree`;
+
+    tip.innerHTML =
+      `<div class="sw-tip-head">` +
+      `<strong>Peak Rain Core · ${pk.district}</strong>` +
+      `${pinned ? '<button type="button" class="sw-tip-close" aria-label="Close tooltip">×</button>' : ''}` +
+      `</div>` +
+      `<div><strong class="${catClass}">${mm6.toFixed(1)} mm/6h (${cat})</strong> · burst ~<strong>${est1h} mm/hr</strong></div>` +
+      `<div style="color:#cbd5e1;">Confidence: ${agree}</div>` +
+      `<div style="color:#94a3b8;font-size:10px;">${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</div>` +
+      `<div class="sw-tip-note">Pin marks the center of the broad ~25 km rain core (not just a small circle).</div>`;
+
+    tip.classList.toggle('pinned', pinned);
+    tip.hidden = false;
+    if (pinned) {
+      tip.querySelector('.sw-tip-close')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hidePeakTip();
+      });
+    }
+
+    const pt = map.project(lngLat || [pk.lon, pk.lat]);
+    const canvasRect = map.getCanvas?.()?.getBoundingClientRect?.() || { left: 0, top: 0 };
+    const screenX = canvasRect.left + pt.x;
+    const screenY = canvasRect.top + pt.y;
+    const tw = tip.offsetWidth || 240;
+    const th = tip.offsetHeight || 110;
+    const left = Math.max(10, Math.min(window.innerWidth - tw - 10, screenX + 14));
+    const top = Math.max(10, Math.min(window.innerHeight - th - 10, screenY - th - 14));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function removeStormLayers() {
+    hidePeakTip();
+    const map = getMap();
+    if (!map) return;
+    try {
+      for (const lid of [SW_WIND_LAYER_ID, SW_OUTLINE_LAYER_ID, SW_FILL_LAYER_ID]) {
+        if (map.getLayer?.(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource?.(SW_SOURCE_ID)) map.removeSource(SW_SOURCE_ID);
+    } catch {}
+  }
+
+  function clearDemPreview() {
+    demPreviewOn = false;
+    lastDemGeoJson = null;
+    demBtn.setAttribute('aria-pressed', 'false');
+    demBtn.textContent = 'Preview Peak on 30m DEM Terrain';
+    const map = getMap();
+    if (!map) return;
+    try {
+      for (const lid of [SW_DEM_PIN_ID, SW_DEM_FLOW_ID, SW_DEM_FILL_ID]) {
+        if (map.getLayer?.(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource?.(SW_DEM_SRC_ID)) map.removeSource(SW_DEM_SRC_ID);
+    } catch {}
+  }
+
+  function drawDemPreview(fc) {
+    const map = getMap();
+    if (!map || !map.isStyleLoaded?.() || !fc) return;
+    lastDemGeoJson = fc;
+    if (!map.getSource(SW_DEM_SRC_ID)) {
+      map.addSource(SW_DEM_SRC_ID, { type: 'geojson', data: fc });
+    } else {
+      map.getSource(SW_DEM_SRC_ID).setData(fc);
+    }
+    const beforeId = findInsertBefore(map);
+    if (!map.getLayer(SW_DEM_FILL_ID)) {
+      map.addLayer({
+        id: SW_DEM_FILL_ID,
+        type: 'fill',
+        source: SW_DEM_SRC_ID,
+        filter: ['==', ['get', 'kind'], 'flood'],
+        paint: {
+          'fill-color': ['coalesce', ['get', 'fill'], '#f97316'],
+          'fill-opacity': ['coalesce', ['get', 'fill_opacity'], 0.3],
+        },
+      }, beforeId);
+    }
+    if (!map.getLayer(SW_DEM_FLOW_ID)) {
+      map.addLayer({
+        id: SW_DEM_FLOW_ID,
+        type: 'line',
+        source: SW_DEM_SRC_ID,
+        filter: ['==', ['get', 'kind'], 'flow'],
+        paint: { 'line-color': '#38bdf8', 'line-width': 2.2, 'line-dasharray': [2, 2], 'line-opacity': 0.9 },
+      });
+    }
+    if (!map.getLayer(SW_DEM_PIN_ID)) {
+      map.addLayer({
+        id: SW_DEM_PIN_ID,
+        type: 'circle',
+        source: SW_DEM_SRC_ID,
+        filter: ['==', ['get', 'kind'], 'center'],
+        paint: {
+          'circle-radius': 8,
+          'circle-color': ['coalesce', ['get', 'color'], '#f97316'],
+          'circle-stroke-color': '#ffffff',
+          'circle-stroke-width': 2.2,
+        },
+      });
+    }
+  }
+
+  function drawStormFrame(fc) {
+    const map = getMap();
+    if (!map || !map.isStyleLoaded?.() || !fc) return;
+    if (!map.getSource(SW_SOURCE_ID)) {
+      map.addSource(SW_SOURCE_ID, { type: 'geojson', data: fc });
+    } else {
+      map.getSource(SW_SOURCE_ID).setData(fc);
+    }
+    const beforeId = findStormInsertBefore(map);
+    if (!map.getLayer(SW_FILL_LAYER_ID)) {
+      map.addLayer({
+        id: SW_FILL_LAYER_ID,
+        type: 'fill',
+        source: SW_SOURCE_ID,
+        filter: ['==', ['get', 'kind'], 'rain'],
+        paint: {
+          'fill-color': ['coalesce', ['get', 'fill'], '#38bdf8'],
+          'fill-opacity': ['coalesce', ['get', 'fill_opacity'], 0.25],
+        },
+      }, beforeId);
+    } else if (beforeId) {
+      try { map.moveLayer(SW_FILL_LAYER_ID, beforeId); } catch {}
+    }
+    // Graduated isohyet contour outlines around each rain band: faint/thin for weak fringes,
+    // progressively bolder, thicker & higher-contrast for heavier centralized rain cores.
+    if (!map.getLayer(SW_OUTLINE_LAYER_ID)) {
+      map.addLayer({
+        id: SW_OUTLINE_LAYER_ID,
+        type: 'line',
+        source: SW_SOURCE_ID,
+        filter: ['==', ['get', 'kind'], 'rain'],
+        paint: {
+          'line-color': ['coalesce', ['get', 'fill'], '#38bdf8'],
+          'line-width': [
+            'interpolate', ['linear'], ['coalesce', ['get', 'band'], 0],
+            0, 0.9,
+            1, 1.4,
+            2, 2.2,
+            3, 2.7,
+            5, 3.2,
+            7, 3.6,
+          ],
+          'line-opacity': [
+            'interpolate', ['linear'], ['coalesce', ['get', 'band'], 0],
+            0, 0.24,
+            1, 0.46,
+            2, 0.80,
+            3, 0.92,
+            5, 0.98,
+            7, 1.0,
+          ],
+        },
+      }, beforeId);
+    } else if (beforeId) {
+      try { map.moveLayer(SW_OUTLINE_LAYER_ID, beforeId); } catch {}
+    }
+    if (!map.getLayer(SW_WIND_LAYER_ID)) {
+      map.addLayer({
+        id: SW_WIND_LAYER_ID,
+        type: 'line',
+        source: SW_SOURCE_ID,
+        filter: ['==', ['get', 'kind'], 'wind'],
+        layout: { visibility: showWind ? 'visible' : 'none' },
+        paint: {
+          'line-color': ['case', ['get', 'in_rain'], 'rgba(248, 250, 252, 0.80)', 'rgba(148, 163, 184, 0.50)'],
+          'line-width': ['case', ['get', 'in_rain'], 1.5, 1.15],
+        },
+      }, beforeId);
+    } else {
+      map.setLayoutProperty(SW_WIND_LAYER_ID, 'visibility', showWind ? 'visible' : 'none');
+      if (beforeId) {
+        try { map.moveLayer(SW_WIND_LAYER_ID, beforeId); } catch {}
+      }
+    }
+    if (mapBound !== map) {
+      mapBound = map;
+      map.on('styledata', () => {
+        if (!enabled) return;
+        const cur = payloadByScenario[scenario];
+        if (cur?.frames?.[stepIdx] && !map.getSource(SW_SOURCE_ID)) {
+          drawStormFrame(cur.frames[stepIdx]);
+        }
+        if (demPreviewOn && lastDemGeoJson && !map.getSource(SW_DEM_SRC_ID)) {
+          drawDemPreview(lastDemGeoJson);
+        }
+      });
+    }
+  }
+
+  function stopPlayback() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    playBtn.setAttribute('aria-pressed', 'false');
+    playBtn.textContent = '▶';
+  }
+
+  function positionBars() {
+    const forecastBar = document.getElementById('selangor-flood-outlook-bar');
+    const fbVisible = Boolean(forecastBar && !forecastBar.hidden);
+    const rainDock = document.getElementById('selangor-rain-tools-dock');
+    const rainDockRect = rainDock?.getBoundingClientRect();
+    const hermesAside = document.querySelector('#selangor-hermes aside');
+    const chatOpen = Boolean(hermesAside && !hermesAside.hidden);
+    const stormBtnRect = toggleBtn.getBoundingClientRect();
+    const barW = bar.getBoundingClientRect().width || 380;
+    const barCenterX = Math.max(18.5 * 16, window.innerWidth * 0.35);
+    const barLeft = barCenterX - barW * 0.5;
+    const barRight = barCenterX + barW * 0.5;
+    // Lift the playback bar cleanly above the front-page docks so no button is ever obscured.
+    const wouldOverlapRightDock = stormBtnRect.width > 0 && (barRight + 10 > stormBtnRect.left);
+    const wouldOverlapLeftDock = Boolean(rainDockRect && rainDockRect.width > 0 && (barLeft - 10 < rainDockRect.right));
+    if (fbVisible) {
+      bar.style.bottom = 'max(8.1rem, calc(env(safe-area-inset-bottom) + 8.1rem))';
+      if (!customCardPos) card.style.bottom = 'max(11.1rem, calc(env(safe-area-inset-bottom) + 11.1rem))';
+    } else if (chatOpen || wouldOverlapRightDock || wouldOverlapLeftDock) {
+      bar.style.bottom = 'max(5.1rem, calc(env(safe-area-inset-bottom) + 5.1rem))';
+      if (!customCardPos) card.style.bottom = 'max(8.2rem, calc(env(safe-area-inset-bottom) + 8.2rem))';
+    } else {
+      bar.style.bottom = 'max(2.25rem, env(safe-area-inset-bottom))';
+      if (!customCardPos) card.style.bottom = 'max(5.3rem, calc(env(safe-area-inset-bottom) + 5.3rem))';
+    }
+    if (customCardPos && !card.hidden) {
+      applyCardPos(customCardPos);
+    }
+  }
+
+  function renderChart(timeline) {
+    if (!timeline?.length) {
+      svgEl.innerHTML = '';
+      return;
+    }
+    const W = 320, H = 84, padL = 24, padR = 6, padT = 10, padB = 18;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxVal = Math.max(15, ...timeline.map((t) => Math.max(t.selangor_p90_mm_6h || 0, t.selangor_p50_mm_6h || 0))) * 1.12;
+    const n = timeline.length;
+    const xOf = (i) => padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2);
+    const yOf = (v) => padT + plotH - (Math.max(0, v) / maxVal) * plotH;
+
+    // Shaded p10–p90 uncertainty polygon.
+    const upper = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(t.selangor_p90_mm_6h).toFixed(1)}`).join(' ');
+    const lower = [...timeline].reverse().map((t, ri) => `${xOf(n - 1 - ri).toFixed(1)},${yOf(t.selangor_p10_mm_6h).toFixed(1)}`).join(' ');
+
+    const gridLines = [0, Math.round(maxVal * 0.5), Math.round(maxVal * 0.9)].map((gv) => {
+      const y = yOf(gv).toFixed(1);
+      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e293b" stroke-width="1"/>` +
+        `<text x="${padL - 4}" y="${Number(y) + 3}" fill="#64748b" font-size="8.5" text-anchor="end">${gv}</text>`;
+    }).join('');
+
+    const barW = Math.max(6, Math.min(13, (plotW / n) * 0.56));
+    const bars = timeline.map((t, i) => {
+      const val = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+      const x = xOf(i);
+      const y = yOf(val);
+      const bh = Math.max(2, padT + plotH - y);
+      const active = i === stepIdx;
+      const fill = active
+        ? (scenario === 'p90' ? '#fb923c' : '#60a5fa')
+        : (scenario === 'p90' ? 'rgba(249,115,22,0.42)' : 'rgba(59,130,246,0.45)');
+      const lbl = (i === 0 || i === Math.floor(n / 2) || i === n - 1 || i % 4 === 0)
+        ? `<text x="${x.toFixed(1)}" y="${H - 3}" fill="${active ? '#e2e8f0' : '#64748b'}" font-size="8.5" text-anchor="middle">${t.rel_label}</text>`
+        : '';
+      return `<g class="sw-bar-hit" data-bar-idx="${i}">` +
+        `<rect x="${(x - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${fill}" stroke="${active ? '#ffffff' : 'none'}" stroke-width="${active ? '1' : '0'}"/>` +
+        `<rect x="${(x - plotW / (2 * n)).toFixed(1)}" y="${padT}" width="${(plotW / n).toFixed(1)}" height="${plotH}" fill="transparent"/>` +
+        `${lbl}</g>`;
+    }).join('');
+
+    const linePts = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h).toFixed(1)}`).join(' ');
+    svgEl.innerHTML =
+      `${gridLines}` +
+      `<polygon points="${upper} ${lower}" fill="rgba(129, 140, 248, 0.18)"/>` +
+      `<polyline points="${linePts}" fill="none" stroke="${scenario === 'p90' ? '#fdba74' : '#93c5fd'}" stroke-width="1.4"/>` +
+      `${bars}`;
+
+    svgEl.querySelectorAll('[data-bar-idx]').forEach((node) => {
+      node.addEventListener('click', () => {
+        stopPlayback();
+        setStep(Number(node.dataset.barIdx));
+      });
+    });
+  }
+
+  function renderJumpButtons(timeline) {
+    jumpsHost.innerHTML = '';
+    const wantedHours = [0, 6, 12, 24, 36, 48];
+    const used = new Set();
+    for (const wh of wantedHours) {
+      let bestIdx = 0, bestDiff = 999;
+      timeline.forEach((t, idx) => {
+        const diff = Math.abs(t.rel_hours - wh);
+        if (diff < bestDiff) { bestDiff = diff; bestIdx = idx; }
+      });
+      if (used.has(bestIdx)) continue;
+      used.add(bestIdx);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = wh === 0 ? 'Now' : `+${wh}h`;
+      b.dataset.jumpIdx = String(bestIdx);
+      b.setAttribute('aria-pressed', String(bestIdx === stepIdx));
+      b.addEventListener('click', () => {
+        stopPlayback();
+        setStep(bestIdx);
+      });
+      jumpsHost.appendChild(b);
+    }
+  }
+
+  function renderStep() {
+    const data = payloadByScenario[scenario];
+    if (!data?.ready) return;
+    const timeline = data.timeline || [];
+    const frames = data.frames || [];
+    stepIdx = Math.max(0, Math.min(timeline.length - 1, stepIdx));
+    stepSlider.max = String(Math.max(0, timeline.length - 1));
+    stepSlider.value = String(stepIdx);
+
+    const t = timeline[stepIdx];
+    const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
+    const mm6 = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+    const rng = (scenario === 'p90' ? t.p90_est_1h_range : t.p50_est_1h_range)
+      || (mm6 < 2.5 ? [0, Math.max(1, Math.round(mm6 * 2))] : [Math.max(1, Math.round(mm6 * 1.7)), Math.max(2, Math.round(mm6 * 2.5))]);
+    const cat = scenario === 'p90' ? t.p90_category : t.p50_category;
+    const catClass = 'sw-cat-' + cat.split(' ')[0];
+    const jpsLabel = cat === 'Dry / Trace' ? 'Dry / Trace' : `JPS ${cat}`;
+    const agree = scenario === 'p90' ? `${t.agree_heavy_pct}% members ≥ Heavy` : `${t.agree_mod_pct}% of ${data.ensemble_members} AI members agree`;
+
+    if (mm6 < 2.5) {
+      readoutEl.innerHTML =
+        `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">Dry / Trace</strong><br>` +
+        `Model 25 km avg: <strong>${mm6.toFixed(1)} mm/6h</strong> · Little to no rain expected<br>` +
+        `<span style="color:#94a3b8;font-size:10px;">${agree} · Valid: ${t.valid_myt} (${scenario === 'p90' ? 'p90' : 'p50'})</span>`;
+    } else {
+      readoutEl.innerHTML =
+        `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">${jpsLabel}</strong><br>` +
+        `Est. local gauge burst: <strong class="${catClass}">~${rng[0]}–${rng[1]} mm/hr</strong><br>` +
+        `<span style="color:#94a3b8;font-size:10px;">Model 25 km avg: ${mm6.toFixed(1)} mm/6h · ${agree}</span><br>` +
+        `<span style="color:#94a3b8;font-size:10px;">Valid: ${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</span>`;
+    }
+
+    timeEl.textContent = `${t.rel_label} · ${t.short_time} MYT`;
+    initEl.textContent = `Init: ${data.init_time_myt}`;
+    modelEl.textContent = `${data.model_name} · ${data.resolution}`;
+
+    if (data.warnings?.length) {
+      const w = data.warnings[0];
+      warningEl.hidden = false;
+      warningEl.innerHTML = `<strong>METMalaysia (${w.scope}):</strong> ${w.title}`;
+    } else {
+      warningEl.hidden = true;
+    }
+
+    jumpsHost.querySelectorAll('button').forEach((b) => {
+      b.setAttribute('aria-pressed', String(Number(b.dataset.jumpIdx) === stepIdx));
+    });
+    renderChart(timeline);
+    if (enabled && frames[stepIdx]) {
+      drawStormFrame(frames[stepIdx]);
+    }
+    if (demPreviewOn) {
+      void runDemPreviewForCurrentStep();
+    }
+  }
+
+  function setStep(idx) {
+    stepIdx = idx;
+    renderStep();
+  }
+
+  async function loadScenario(sc, forceRefresh = false) {
+    if (!forceRefresh && payloadByScenario[sc]?.ready) {
+      renderJumpButtons(payloadByScenario[sc].timeline);
+      renderStep();
+      return;
+    }
+    readoutEl.textContent = forceRefresh
+      ? 'Refreshing live 51-member ECMWF AI ensemble from dynamical.org…'
+      : 'Loading 51-member ECMWF AI ensemble for Selangor…';
+    try {
+      const url = `/full/api/storm-watch?scenario=${encodeURIComponent(sc)}${forceRefresh ? '&refresh=1' : ''}`;
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json();
+      if (!data?.ready) {
+        readoutEl.textContent = data?.error || 'Storm Watch data is currently warming up — click ↻ in a few seconds.';
+        return;
+      }
+      if (forceRefresh) payloadByScenario = { p50: null, p90: null };
+      payloadByScenario[sc] = data;
+      renderJumpButtons(data.timeline);
+      renderStep();
+    } catch {
+      readoutEl.textContent = 'Could not reach Storm Watch endpoint — check local dashboard server.';
+    }
+  }
+
+  async function runDemPreviewForCurrentStep() {
+    const data = payloadByScenario[scenario];
+    const t = data?.timeline?.[stepIdx];
+    if (!t) return;
+    const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
+    const mm6 = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+    const est1h = scenario === 'p90' ? t.p90_est_1h : t.p50_est_1h;
+    const estRain = Math.max(8, Math.min(95, Math.round(est1h || mm6 * 2.1)));
+    demBtn.textContent = `Loading 30m DEM runoff (${pk.district} · ~${estRain} mm/hr)…`;
+    try {
+      const spots = `${pk.lon.toFixed(5)},${pk.lat.toFixed(5)},${estRain}`;
+      const res = await fetch(`/full/api/simulate-rain?spots=${encodeURIComponent(spots)}&wetness=live&horizon=3`, { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const sim = await res.json();
+      if (sim?.geojson) {
+        drawDemPreview(sim.geojson);
+        const area = sim.summary?.flooded_area_km2 ?? '?';
+        demBtn.textContent = `Clear 30m DEM Preview (~${area} km² in ${pk.district})`;
+        const map = getMap();
+        if (map?.easeTo && demPreviewOn) {
+          map.easeTo({ center: [pk.lon, pk.lat], zoom: Math.max(map.getZoom(), 11.2), duration: 700 });
+        }
+      }
+    } catch {
+      demBtn.textContent = 'DEM preview failed — click to retry';
+    }
+  }
+
+  function setEnabled(next) {
+    enabled = Boolean(next);
+    toggleBtn.setAttribute('aria-pressed', String(enabled));
+    card.hidden = !enabled;
+    bar.hidden = !enabled;
+    positionBars();
+    if (!enabled) {
+      stopPlayback();
+      clearDemPreview();
+      removeStormLayers();
+      return;
+    }
+    void loadScenario(scenario, false);
+  }
+
+  toggleBtn.addEventListener('click', () => setEnabled(!enabled));
+  closeBtn.addEventListener('click', () => setEnabled(false));
+  refreshBtn.addEventListener('click', () => void loadScenario(scenario, true));
+  windChk?.addEventListener('change', () => {
+    showWind = Boolean(windChk.checked);
+    const map = getMap();
+    if (map?.getLayer?.(SW_WIND_LAYER_ID)) {
+      map.setLayoutProperty(SW_WIND_LAYER_ID, 'visibility', showWind ? 'visible' : 'none');
+    }
+  });
+
+  scenarioBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      scenario = btn.dataset.scenario;
+      scenarioBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      void loadScenario(scenario, false);
+    });
+  });
+
+  stepSlider.addEventListener('input', () => {
+    stopPlayback();
+    setStep(Number(stepSlider.value));
+  });
+
+  playBtn.addEventListener('click', () => {
+    if (playTimer) {
+      stopPlayback();
+      return;
+    }
+    const len = payloadByScenario[scenario]?.timeline?.length || 0;
+    if (len < 2) return;
+    playBtn.setAttribute('aria-pressed', 'true');
+    playBtn.textContent = '❚❚';
+    playTimer = setInterval(() => {
+      const total = payloadByScenario[scenario]?.timeline?.length || 1;
+      setStep((stepIdx + 1) % total);
+    }, 950);
+  });
+
+  demBtn.addEventListener('click', () => {
+    if (demPreviewOn) {
+      clearDemPreview();
+      return;
+    }
+    demPreviewOn = true;
+    demBtn.setAttribute('aria-pressed', 'true');
+    void runDemPreviewForCurrentStep();
+  });
+
+  window.addEventListener('selangor:flood-forecast-state', positionBars);
+  window.addEventListener('resize', positionBars);
+  setInterval(positionBars, 1200);
+})();

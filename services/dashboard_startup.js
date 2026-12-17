@@ -1,6 +1,18 @@
 // The service worker can serve the app shell for /full/ without following the
 // server redirect. This runtime script runs before GeoLibre reads the URL.
 (() => {
+  // Force compact desktop-width layout (1024px) on mobile browsers automatically so visitors
+  // get the full desktop dashboard at a comfortable readable scale without tapping "Desktop site".
+  const vp = document.querySelector('meta[name="viewport"]');
+  if (vp) {
+    vp.setAttribute('content', 'width=1024, viewport-fit=cover');
+  } else {
+    const meta = document.createElement('meta');
+    meta.name = 'viewport';
+    meta.content = 'width=1024, viewport-fit=cover';
+    (document.head || document.documentElement).appendChild(meta);
+  }
+
   const url = new URL(window.location.href);
   const launchParameters = ['url', 'project', 'projectUrl', 'project_url', 'data', 'service', 'stac', 'tool'];
   if (['/full', '/full/', '/full/index.html'].includes(url.pathname) && !url.hash
@@ -83,6 +95,8 @@
     inject('selangor-pothole-ui', '/full/pothole-panel.js');
     inject('selangor-flood-outlook-bar', '/full/forecast-bar.js');
     inject('selangor-dem-control-script', '/full/dem-control.js');
+    inject('selangor-storm-watch-script', '/full/storm-watch.js');
+    inject('selangor-live-runoff-script', '/full/live-runoff.js');
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadExtraUi, { once: true });
   else loadExtraUi();

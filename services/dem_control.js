@@ -201,6 +201,11 @@
   function findInsertBeforeId(map) {
     const layers = map?.getStyle?.()?.layers || [];
     const prefixes = [
+      'selangor-storm-watch-fill',
+      'layer-selangor-state-mask',
+      'selangor-live-runoff-fill',
+      'selangor-storm-watch-dem-fill',
+      'selangor-rain-sim-fill',
       'layer-selangor-flood-forecast-districts',
       'layer-selangor-jps-rivers',
       'layer-selangor-district-boundaries',
@@ -394,7 +399,13 @@
     const demRight = Math.round(potholeRight + potholeW + gap);
     root.style.right = `${demRight}px`;
 
-    // Keep elevation legend neatly above the 3 buttons (or to the left of open Ask Hermes chat).
+    const stormUi = document.getElementById('selangor-storm-watch-ui');
+    if (stormUi) {
+      const demW = root.getBoundingClientRect().width || 124;
+      stormUi.style.right = `${Math.round(demRight + demW + gap)}px`;
+    }
+
+    // Keep elevation legend neatly above the dock buttons (or to the left of open Ask Hermes chat).
     legend.style.right = chatOpen ? `${potholeRight}px` : `${edgeRight}px`;
   }
 

@@ -1,1 +1,5 @@
 psycopg[binary]>=3.2,<4
+numpy>=1.26
+icechunk>=2.0
+zarr>=3.0
+xarray>=2025.1
