@@ -411,10 +411,8 @@
     for (const [val, btn] of buttons.entries()) {
       btn.setAttribute('aria-pressed', String(val === activeHorizon));
     }
-    if (cityDemoBtn) cityDemoBtn.setAttribute('aria-pressed', String(activeDemo));
     if (note) {
       if (placedSpots.length > 0) note.textContent = `· ${placedSpots.length} rain spot${placedSpots.length > 1 ? 's' : ''}`;
-      else if (activeDemo) note.textContent = '· 4-city storm demo';
       else note.textContent = '· Experimental estimate';
     }
     notifySimState();
@@ -462,7 +460,6 @@
     </div>
     <div class="rsim-actions">
       <button type="button" class="primary" data-rsim-pick aria-pressed="false">+ Add rain spot</button>
-      <button type="button" class="demo-city" data-rsim-4city aria-pressed="false">4-City Storm Demo</button>
       <button type="button" data-rsim-clear>Clear all</button>
     </div>
     <div class="rsim-spots" data-rsim-spots></div>
@@ -499,7 +496,6 @@
   (document.body || document.documentElement).append(bar, simCard, pickToast);
 
   const pickBtn = simCard.querySelector('[data-rsim-pick]');
-  const cityDemoBtn = simCard.querySelector('[data-rsim-4city]');
   const clearBtn = simCard.querySelector('[data-rsim-clear]');
   const closeBtn = simCard.querySelector('[data-rsim-close]');
   const spotsHost = simCard.querySelector('[data-rsim-spots]');
@@ -705,8 +701,6 @@
   window.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && pickingSpot) stopPicking();
   });
-
-  cityDemoBtn.addEventListener('click', () => void applyForecast(activeHorizon, !activeDemo));
 
   clearBtn.addEventListener('click', () => {
     stopPicking();
