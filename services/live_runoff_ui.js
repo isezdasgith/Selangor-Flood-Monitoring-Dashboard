@@ -374,14 +374,14 @@
 
   const THRESH_OPTIONS = {
     '1h': [
-      { val: 5,  label: '≥ 5 (Light+)' },
-      { val: 11, label: '≥ 11 (JPS Mod+)' },
-      { val: 31, label: '≥ 31 (JPS Heavy+)' },
+      { val: 5,  label: 'All (≥5)',     tip: 'Show all raining gauges ≥ 5 mm/hr (Light, Moderate, Heavy & Very Heavy)' },
+      { val: 11, label: 'Mod+ (≥11)',   tip: 'Show JPS Moderate and heavier gauges ≥ 11 mm/hr' },
+      { val: 31, label: 'Heavy+ (≥31)', tip: 'Show only JPS Heavy & Very Heavy storm cores ≥ 31 mm/hr' },
     ],
     today: [
-      { val: 10, label: '≥ 10 mm' },
-      { val: 20, label: '≥ 20 mm' },
-      { val: 40, label: '≥ 40 mm' },
+      { val: 10, label: 'All (≥10mm)',    tip: 'Show all gauges with ≥ 10 mm accumulated today' },
+      { val: 20, label: 'Mod+ (≥20mm)',   tip: 'Show gauges with ≥ 20 mm accumulated today' },
+      { val: 40, label: 'Heavy+ (≥40mm)', tip: 'Show gauges with ≥ 40 mm accumulated today' },
     ],
   };
 
@@ -533,13 +533,14 @@
   }
 
   function renderThreshPills() {
-    threshHost.innerHTML = '<span>Filter:</span>';
+    threshHost.innerHTML = '<span title="Minimum rainfall cutoff (includes all gauges at or above this level)">Min:</span>';
     const opts = THRESH_OPTIONS[metric] || THRESH_OPTIONS['1h'];
     if (!opts.some((o) => o.val === minMm)) minMm = opts[1].val;
     opts.forEach((o) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = o.label;
+      if (o.tip) b.title = o.tip;
       b.setAttribute('aria-pressed', String(o.val === minMm));
       b.addEventListener('click', () => {
         minMm = o.val;
@@ -580,7 +581,7 @@
         listEl.innerHTML = '';
         summaryEl.innerHTML =
           `<strong>No live JPS gauges ≥ ${minMm} ${data.unit || 'mm'}</strong> right now.<br>` +
-          `<span style="color:#94a3b8;font-size:10.5px;">Try switching to <strong>≥ 5 (Light+)</strong> or <strong>Today Total</strong> to inspect earlier rain accumulation.</span>`;
+          `<span style="color:#94a3b8;font-size:10.5px;">Try switching to <strong>${metric === 'today' ? 'All (≥10mm)' : 'All (≥5)'}</strong> or <strong>${metric === 'today' ? 'Last 1h' : 'Today Total'}</strong> to inspect other rainfall.</span>`;
         zoomBtn.disabled = true;
         return;
       }
