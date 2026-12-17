@@ -912,7 +912,11 @@
     const cat = scenario === 'p90' ? t.p90_category : t.p50_category;
     const catClass = 'sw-cat-' + cat.split(' ')[0];
     const jpsLabel = cat === 'Dry / Trace' ? 'Dry / Trace' : `JPS ${cat}`;
-    const agree = scenario === 'p90' ? `${t.agree_heavy_pct}% members ≥ Heavy` : `${t.agree_mod_pct}% of ${data.ensemble_members} AI members agree`;
+    const agreePct = scenario === 'p90' ? t.agree_heavy_pct : t.agree_mod_pct;
+    const agreeCount = Math.round((agreePct / 100) * (data.ensemble_members || 51));
+    const agree = scenario === 'p90'
+      ? `Heavy rain chance: ${agreePct}% (${agreeCount}/${data.ensemble_members} models)`
+      : `Rain chance: ${agreePct}% (${agreeCount}/${data.ensemble_members} AI models)`;
 
     if (mm6 < 2.5) {
       readoutEl.innerHTML =
