@@ -16,10 +16,10 @@ import urllib.request
 import numpy as np
 
 from monitoring_store import MYT, utc_now
-from selangor_dem import PROJECT_PATH, _trace_mask_polygons
+from selangor_dem import PROJECT_PATH, _rdp_simplify, _trace_mask_polygons
 
 CACHE_PATH = Path(__file__).resolve().with_name('storm_watch_cache.json')
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 REFRESH_INTERVAL_SECONDS = 45 * 60
 WARNING_REFRESH_SECONDS = 15 * 60
 
@@ -350,8 +350,45 @@ def _peak_tier_color(mm_6h):
     return '#38bdf8'
 
 
-def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_rain=None, peak_point=None):
-    """Convert one 2D rainfall + wind grid into smooth radar-contour + wind-arrow + peak-core GeoJSON."""
+def _build_peak_district_features(district_names, mm_6h):
+    """Emit simplified boundary polygon features for the peak district(s) when rain >= 2.5 mm/6h."""
+    val = float(mm_6h or 0.0)
+    if val < 2.5 or not district_names:
+        return []
+    wanted = set(district_names)
+    color = '#ef4444' if val >= 30.0 else ('#fb923c' if val >= 15.0 else ('#facc15' if val >= 7.0 else '#3b82f6'))
+    feats = []
+    for d in _load_selangor_district_polygons():
+        if d['name'] not in wanted:
+            continue
+        simp_polys = []
+        for rings in d['polys']:
+            if not rings or len(rings[0]) < 4:
+                continue
+            outer = _rdp_simplify(rings[0], eps=0.0022)
+            if len(outer) >= 4:
+                simp_polys.append([[[round(p[0], 4), round(p[1], 4)] for p in outer]])
+        if not simp_polys:
+            continue
+        geom = (
+            {'type': 'Polygon', 'coordinates': simp_polys[0]}
+            if len(simp_polys) == 1
+            else {'type': 'MultiPolygon', 'coordinates': simp_polys}
+        )
+        feats.append({
+            'type': 'Feature',
+            'geometry': geom,
+            'properties': {
+                'kind': 'peak-district',
+                'district': d['name'],
+                'color': color,
+            },
+        })
+    return feats
+
+
+def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_rain=None, peak_point=None, peak_districts=None):
+    """Convert one 2D rainfall + wind grid into smooth radar-contour + wind-arrow + peak-district GeoJSON."""
     factor = 4
     smooth = smooth_rain if smooth_rain is not None else _upsample_bilinear(rain_grid, factor=factor)
     lon0 = float(lons_asc[0])
@@ -388,6 +425,7 @@ def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_
     features.extend(_wind_arrow_features(u_grid, v_grid, lats_desc, lons_asc, rain_grid))
     if peak_point and float(peak_point.get('mm_6h') or 0.0) >= 2.5:
         mm_val = float(peak_point['mm_6h'])
+        features.extend(_build_peak_district_features(peak_districts or [peak_point.get('district')], mm_val))
         features.append({
             'type': 'Feature',
             'geometry': {
@@ -629,15 +667,38 @@ def fetch_ecmwf_aifs_ens_snapshot():
                 'agree_heavy_pct': int(round(d_ag_h * 100.0)),
             })
 
-        peak_p50_raw = max(district_stats, key=lambda x: x['p50_mm_6h'])
-        peak_p90_raw = max(district_stats, key=lambda x: x['p90_mm_6h'])
+        def _short_dname(n):
+            return 'Petaling' if n == 'Shah Alam / Petaling' else ('KL' if n == 'Kuala Lumpur' else n)
+
+        def _format_peak_group(names):
+            if len(names) == 1:
+                return names[0]
+            short = [_short_dname(n) for n in names[:3]]
+            if len(short) == 2:
+                return f"{short[0]} & {short[1]}"
+            return f"{short[0]}, {short[1]} & {short[2]}"
+
+        peak_p50_raw = max(district_stats, key=lambda x: (x['p50_mm_6h'], x['p90_mm_6h']))
+        peak_p90_raw = max(district_stats, key=lambda x: (x['p90_mm_6h'], x['p50_mm_6h']))
+        tied_p50 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p50_mm_6h'], x['p90_mm_6h']), reverse=True)
+            if peak_p50_raw['p50_mm_6h'] - d['p50_mm_6h'] <= 0.1
+        ][:3]
+        tied_p90 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p90_mm_6h'], x['p50_mm_6h']), reverse=True)
+            if peak_p90_raw['p90_mm_6h'] - d['p90_mm_6h'] <= 0.1
+        ][:3]
         peak_p50_d = {
             **peak_p50_raw,
+            'district': _format_peak_group(tied_p50),
+            'districts': tied_p50,
             'lon': peak_p50_raw['lon'],
             'lat': peak_p50_raw['lat'],
         }
         peak_p90_d = {
             **peak_p90_raw,
+            'district': _format_peak_group(tied_p90),
+            'districts': tied_p90,
             'lon': peak_p90_raw['lon_p90'],
             'lat': peak_p90_raw['lat_p90'],
         }
@@ -671,6 +732,7 @@ def fetch_ecmwf_aifs_ens_snapshot():
             'agree_heavy_pct': sel_ag_heavy,
             'peak_p50': peak_p50_d,
             'peak_p90': peak_p90_d,
+            'all_districts': district_stats,
             'top_districts': sorted(district_stats, key=lambda x: x['p90_mm_6h'], reverse=True)[:5],
         })
 
@@ -678,12 +740,23 @@ def fetch_ecmwf_aifs_ens_snapshot():
             fr['p50'], fr['u'], fr['v'], lats, lons,
             smooth_rain=sm_p50,
             peak_point={'lon': peak_p50_d['lon'], 'lat': peak_p50_d['lat'], 'mm_6h': sel_p50, 'district': peak_p50_d['district']},
+            peak_districts=tied_p50,
         ))
         frames_p90.append(_build_frame_geojson(
             fr['p90'], fr['u'], fr['v'], lats, lons,
             smooth_rain=sm_p90,
             peak_point={'lon': peak_p90_d['lon'], 'lat': peak_p90_d['lat'], 'mm_6h': sel_p90, 'district': peak_p90_d['district']},
+            peak_districts=tied_p90,
         ))
+
+    # Store compact coarse grids for the first 5 steps (~0-12h) so FloodForecaster can query exact
+    # upcoming rainfall at any JPS river station (lon, lat) in <0.05 ms without blocking on network.
+    short_grids = {
+        'lats': [round(float(x), 3) for x in lats],
+        'lons': [round(float(x), 3) for x in lons],
+        'p50': [[[round(float(v), 2) for v in row] for row in fr['p50']] for fr in interp_frames[:5]],
+        'p90': [[[round(float(v), 2) for v in row] for row in fr['p90']] for fr in interp_frames[:5]],
+    }
 
     return {
         'schema_version': CACHE_SCHEMA_VERSION,
@@ -697,6 +770,7 @@ def fetch_ecmwf_aifs_ens_snapshot():
         'fetched_at_myt': now_utc.astimezone(MYT).strftime('%d %b %Y, %H:%M MYT'),
         'ensemble_members': n_members,
         'timeline': timeline,
+        'short_grids': short_grids,
         'frames': {
             'p50': frames_p50,
             'p90': frames_p90,
@@ -842,6 +916,80 @@ class StormWatchService:
             'frames': frames,
             'warnings': warnings,
             'stale_error': self.last_error,
+        }
+
+    def forecast_rain_at(self, lon, lat, horizon_hours=3, district=None):
+        """Fast non-blocking spatial lookup of upcoming Storm Watch rainfall at (lon, lat) over next horizon_hours.
+
+        Used by FloodForecaster to implement Nevo et al. (2022) Hindcast + Forecast coupling without ever
+        blocking live JPS requests on external network I/O.
+        """
+        with self.lock:
+            snap = self.snapshot
+        if not snap or not snap.get('timeline'):
+            return None
+        try:
+            h = max(1, int(horizon_hours))
+        except (TypeError, ValueError):
+            h = 3
+        timeline = snap['timeline']
+        # Select steps whose valid window overlaps the requested +1h/+3h/+6h outlook.
+        max_rel = 2.0 if h <= 1 else (h + 1.5)
+        idxs = [i for i, t in enumerate(timeline) if float(t.get('rel_hours') or 0.0) <= max_rel]
+        if not idxs:
+            idxs = [0]
+
+        sg = snap.get('short_grids')
+        best_p50 = 0.0
+        best_p90 = 0.0
+        best_idx = idxs[0]
+
+        if sg and sg.get('lats') and sg.get('lons') and sg.get('p50') and lon is not None and lat is not None:
+            g_lats = np.asarray(sg['lats'], dtype=np.float64)
+            g_lons = np.asarray(sg['lons'], dtype=np.float64)
+            for idx in idxs:
+                if idx >= len(sg['p50']):
+                    continue
+                g50 = np.asarray(sg['p50'][idx], dtype=np.float32)
+                g90 = np.asarray(sg['p90'][idx], dtype=np.float32)
+                v50 = _bilinear_sample(g50, g_lats, g_lons, float(lat), float(lon))
+                v90 = _bilinear_sample(g90, g_lats, g_lons, float(lat), float(lon))
+                if v50 > best_p50 or (v50 == best_p50 and v90 > best_p90):
+                    best_p50, best_p90, best_idx = v50, v90, idx
+        else:
+            # Graceful fallback for cached snapshots before short_grids is populated: match district or GeoJSON bands.
+            dist_low = str(district or '').strip().lower()
+            frames_p50 = (snap.get('frames') or {}).get('p50') or []
+            for idx in idxs:
+                t = timeline[idx]
+                v50, v90 = 0.0, 0.0
+                dlist = t.get('all_districts') or t.get('top_districts') or []
+                match = next((d for d in dlist if dist_low and dist_low in str(d.get('district') or '').lower()), None)
+                if match:
+                    v50 = float(match.get('p50_mm_6h') or 0.0)
+                    v90 = float(match.get('p90_mm_6h') or 0.0)
+                elif lon is not None and lat is not None and idx < len(frames_p50):
+                    for feat in (frames_p50[idx].get('features') or []):
+                        props = feat.get('properties') or {}
+                        if props.get('kind') != 'rain':
+                            continue
+                        geom = feat.get('geometry') or {}
+                        polys = [geom['coordinates']] if geom.get('type') == 'Polygon' else (geom.get('coordinates') or [] if geom.get('type') == 'MultiPolygon' else [])
+                        if any(_point_in_polygon_with_holes((float(lon), float(lat)), p) for p in polys):
+                            v50 = max(v50, float(props.get('mm_6h_min') or 0.0))
+                if v50 > best_p50 or (v50 == best_p50 and v90 > best_p90):
+                    best_p50, best_p90, best_idx = v50, v90, idx
+
+        t_best = timeline[best_idx]
+        return {
+            'p50_mm_6h': round(best_p50, 1),
+            'p90_mm_6h': round(best_p90, 1),
+            'est_local_1h_mm': _est_peak_1h_from_6h(best_p50),
+            'est_local_range': _est_peak_1h_range(best_p50),
+            'category': _jps_storm_category(best_p50),
+            'valid_myt': t_best.get('valid_myt'),
+            'rel_label': t_best.get('rel_label'),
+            'agree_mod_pct': int(t_best.get('agree_mod_pct') or 0),
         }
 
     def api_summary(self, district=None):

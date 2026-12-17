@@ -7,6 +7,8 @@
   const SW_FILL_LAYER_ID = 'selangor-storm-watch-fill';
   const SW_OUTLINE_LAYER_ID = 'selangor-storm-watch-outline';
   const SW_WIND_LAYER_ID = 'selangor-storm-watch-wind';
+  const SW_PEAK_DIST_GLOW_ID = 'selangor-storm-watch-peak-dist-glow';
+  const SW_PEAK_DIST_LINE_ID = 'selangor-storm-watch-peak-dist-line';
   const SW_DEM_SRC_ID = 'selangor-storm-watch-dem-src';
   const SW_DEM_FILL_ID = 'selangor-storm-watch-dem-fill';
   const SW_DEM_FLOW_ID = 'selangor-storm-watch-dem-flow';
@@ -611,12 +613,26 @@
     tip.style.top = `${Math.round(top)}px`;
   }
 
+  function findPeakDistInsertBefore(map) {
+    const layers = map?.getStyle?.()?.layers || [];
+    const prefixes = [
+      'layer-selangor-jps-rain',
+      'layer-selangor-jps-water',
+      'layer-selangor-flood-forecast-stations',
+    ];
+    for (const pref of prefixes) {
+      const hit = layers.find((l) => l.id && l.id.startsWith(pref));
+      if (hit) return hit.id;
+    }
+    return undefined;
+  }
+
   function removeStormLayers() {
     hidePeakTip();
     const map = getMap();
     if (!map) return;
     try {
-      for (const lid of [SW_WIND_LAYER_ID, SW_OUTLINE_LAYER_ID, SW_FILL_LAYER_ID]) {
+      for (const lid of [SW_PEAK_DIST_LINE_ID, SW_PEAK_DIST_GLOW_ID, SW_WIND_LAYER_ID, SW_OUTLINE_LAYER_ID, SW_FILL_LAYER_ID]) {
         if (map.getLayer?.(lid)) map.removeLayer(lid);
       }
       if (map.getSource?.(SW_SOURCE_ID)) map.removeSource(SW_SOURCE_ID);
@@ -758,6 +774,38 @@
       if (beforeId) {
         try { map.moveLayer(SW_WIND_LAYER_ID, beforeId); } catch {}
       }
+    }
+    // Glowing peak-district boundary highlight rendered directly from Storm Watch's own GeoJSON source
+    // so it always displays reliably above the state mask and below JPS station dots.
+    const peakDistBefore = findPeakDistInsertBefore(map);
+    if (!map.getLayer(SW_PEAK_DIST_GLOW_ID)) {
+      map.addLayer({
+        id: SW_PEAK_DIST_GLOW_ID,
+        type: 'line',
+        source: SW_SOURCE_ID,
+        filter: ['==', ['get', 'kind'], 'peak-district'],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': ['coalesce', ['get', 'color'], '#3b82f6'],
+          'line-width': 7.5,
+          'line-opacity': 0.34,
+          'line-blur': 3,
+        },
+      }, peakDistBefore);
+    }
+    if (!map.getLayer(SW_PEAK_DIST_LINE_ID)) {
+      map.addLayer({
+        id: SW_PEAK_DIST_LINE_ID,
+        type: 'line',
+        source: SW_SOURCE_ID,
+        filter: ['==', ['get', 'kind'], 'peak-district'],
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': ['coalesce', ['get', 'color'], '#3b82f6'],
+          'line-width': 2.8,
+          'line-opacity': 0.96,
+        },
+      }, peakDistBefore);
     }
     if (mapBound !== map) {
       mapBound = map;

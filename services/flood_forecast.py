@@ -395,6 +395,40 @@ def _normalized_stage_nd(level, thresholds):
     return round(max(-1.5, min(2.5, (level - base) / max(0.5, top - base))), 3)
 
 
+def _infer_selangor_basin(station_name, district_key, coords):
+    """Map a Selangor JPS river gauge to its primary hydrological river basin for upstream->downstream linking."""
+    nm = str(station_name or '').upper()
+    dk = str(district_key or '').upper()
+    lat = coords[1] if coords and len(coords) >= 2 else None
+
+    if any(k in nm for k in ('BULOH', 'PAYA JARAS', 'SAUJANA AMAN', 'SASARAN')):
+        return 'BULOH'
+    if any(k in nm for k in ('KLANG', 'GOMBAK', 'BATU', 'BUNUS', 'KERAYONG', 'KEROH', 'TOBA', 'DAMANSARA', 'PENCHALA', 'AMPANG', 'SRI MUDA', 'TTDI', 'T.T.D.I', 'USJ', 'PUCHONG', 'SUBANG')):
+        return 'KLANG'
+    if any(k in nm for k in ('LANGAT', 'SEMENYIH', 'LUI', 'RINCHING', 'BERANANG', 'KAJANG', 'PANGSUN', 'BANTING', 'DENGKIL', 'BANGI', 'BALAK')):
+        return 'LANGAT'
+    if any(k in nm for k in ('SELANGOR', 'BATANG KALI', 'SERENDAH', 'ULU YAM', 'KERLING', 'AMPANG PECAH', 'RANTAU PANJANG', 'TELUK PENYAMUN', 'RASA', 'KUALA KUBU')):
+        return 'SELANGOR'
+    if any(k in nm for k in ('BERNAM', 'AIR TAWAR', 'SG. BESAR', 'SG BESAR', 'SABAK', 'PARIT', 'TEBOK')):
+        return 'BERNAM'
+    if any(k in nm for k in ('SEPANG', 'PELEK')):
+        return 'SEPANG'
+
+    if dk in ('GOMBAK', 'KUALA LUMPUR', 'PETALING', 'KLANG'):
+        return 'KLANG'
+    if dk in ('HULU LANGAT', 'PUTRAJAYA', 'KUALA LANGAT'):
+        return 'LANGAT'
+    if dk == 'HULU SELANGOR':
+        return 'BERNAM' if (lat is not None and lat >= 3.66) else 'SELANGOR'
+    if dk == 'KUALA SELANGOR':
+        return 'SELANGOR'
+    if dk == 'SABAK BERNAM':
+        return 'BERNAM'
+    if dk == 'SEPANG':
+        return 'SEPANG' if (lat is not None and lat < 2.84) else 'LANGAT'
+    return dk or 'OTHER'
+
+
 def _next_threshold_eta(level, thresholds, slope):
     if level is None or slope is None or slope < 0.025:
         return None, None
@@ -409,10 +443,11 @@ def _next_threshold_eta(level, thresholds, slope):
 
 
 class FloodForecaster:
-    """Computes cached 1-6h hybrid flood risk forecasts purely from live PostGIS JPS telemetry + IDW/API + Pooled ML."""
+    """Computes cached 1-6h hybrid flood risk forecasts from live PostGIS JPS telemetry + IDW/API + Pooled ML + Storm Watch + upstream river linking."""
 
-    def __init__(self, store, *, project_path=PROJECT_PATH):
+    def __init__(self, store, *, project_path=PROJECT_PATH, storm_watch=None):
         self.store = store
+        self.storm_watch = storm_watch
         self.geometries, self.project_station_coords, self.river_segments = _load_project_geometries(project_path)
         self.ml = PooledFloodML()
         self.dem = SelangorDEM()
@@ -595,7 +630,26 @@ class FloodForecaster:
                     # Observed catchment rainfall still routing downstream over the 1-6h concentration window.
                     forcing = 0.65 * local_3h + 0.85 * (local_1h or 0.0)
                     rain_lift = min(0.38 * span, (forcing / 50.0) * 0.35 * span * api_factor)
-                physics_proj = level + trend_lift + rain_lift
+
+                # Nevo et al. (2022) Hindcast + Forecast coupling: pull upcoming Storm Watch rain for +1h/+3h/+6h.
+                # Kept conservative: only >= 7.0 mm/6h (JPS Moderate+) adds future river lift so light showers never cause false alarms.
+                sw_info = None
+                future_rain_lift = 0.0
+                if horizon > 0 and self.storm_watch is not None and rec['coordinates']:
+                    try:
+                        sw_info = self.storm_watch.forecast_rain_at(
+                            rec['coordinates'][0], rec['coordinates'][1],
+                            horizon_hours=horizon, district=dist,
+                        )
+                    except Exception:
+                        sw_info = None
+                if sw_info and span is not None and float(sw_info.get('p50_mm_6h') or 0.0) >= 7.0:
+                    sw_p50 = float(sw_info['p50_mm_6h'])
+                    h_scale = {1: 0.30, 3: 0.70, 6: 1.00}.get(horizon, 0.70)
+                    sw_frac = min(0.42, ((sw_p50 - 5.5) / 28.0) * 0.42) * h_scale * api_factor
+                    future_rain_lift = min(0.42 * span, sw_frac * span)
+
+                physics_proj = level + trend_lift + rain_lift + future_rain_lift
 
                 # Pooled ML hybrid prediction (Ridge delta + calibrated Logistic Alert probability).
                 if horizon > 0 and s_norm is not None and thresholds.get('alert') is not None:
@@ -684,10 +738,29 @@ class FloodForecaster:
                 _nearest_river_angle(rec['coordinates'][0], rec['coordinates'][1], self.river_segments)
                 if rec['coordinates'] else None
             )
+            if spike:
+                sw_info = None
+                future_rain_lift = 0.0
+            if sw_info:
+                sw_p50_v = float(sw_info.get('p50_mm_6h') or 0.0)
+                rng = sw_info.get('est_local_range') or [0, 0]
+                if sw_p50_v >= 7.0:
+                    storm_watch_text = (
+                        f"Incoming {sw_info.get('category')} ({sw_info.get('rel_label')}) · "
+                        f"est. ~{rng[0]}–{rng[1]} mm/hr ({sw_p50_v:.1f} mm/6h avg)"
+                    )
+                elif sw_p50_v >= 2.5:
+                    storm_watch_text = f"Light rain ({sw_info.get('rel_label')}, {sw_p50_v:.1f} mm/6h avg · minimal river impact)"
+                else:
+                    storm_watch_text = 'Dry / Trace next 6h (Storm Watch)'
+            else:
+                storm_watch_text = 'Not loaded' if horizon > 0 else 'Select +1h, +3h, or +6h'
+
             dem_elev = (
                 self.dem.elevation_at(rec['coordinates'][0], rec['coordinates'][1])
                 if (self.dem.ready and rec['coordinates']) else None
             )
+            basin_name = _infer_selangor_basin(rec['station_name'] or rec['station_code'], dist, rec['coordinates'])
             excess_m = (
                 max(0.0, proj_level - thresholds['alert'])
                 if (thresholds.get('alert') is not None and proj_level is not None) else max(0.0, (slope or 0.0) * max(1, horizon) * 0.5)
@@ -698,6 +771,7 @@ class FloodForecaster:
                 'station_name': rec['station_name'] or rec['station_code'],
                 'district': dist.title(),
                 'district_key': dist,
+                'basin': basin_name,
                 'coordinates': rec['coordinates'],
                 'risk_level': risk,
                 'risk_rank': RISK_ORDER[risk],
@@ -716,6 +790,11 @@ class FloodForecaster:
                 'thresholds_m': thresholds,
                 'rain_3h_mm': local_3h,
                 'local_rain_text': local_rain_text,
+                'storm_watch_rain': sw_info,
+                'storm_watch_text': storm_watch_text,
+                'future_rain_lift_m': round(future_rain_lift, 2),
+                'upstream_lift_m': 0.0,
+                'upstream_note': None,
                 'flash_flood_prob_pct': flash_prob,
                 'flash_flood_text': flash_text,
                 'spread_km': spread_km,
@@ -732,6 +811,82 @@ class FloodForecaster:
             }
             stations_out.append(item)
             stations_by_district[dist].append(item)
+
+        # 4b. Pass 2: Basin-matched Upstream -> Downstream river wave routing (Nevo et al. 2022 spatial lag).
+        # Links active surging/alert upstream JPS gauges to lower-elevation downstream gauges in the SAME river basin.
+        if horizon > 0:
+            upstream_sources = [
+                u for u in stations_out
+                if not u.get('sensor_spike')
+                and u.get('coordinates')
+                and u.get('dem_elev_m') is not None
+                and (
+                    u['current_category'] in ('alert', 'warning', 'danger')
+                    or _is_notable_watch_station(u, include_spikes=False)
+                )
+            ]
+            if upstream_sources:
+                for dst in stations_out:
+                    if dst.get('sensor_spike') or not dst.get('coordinates') or dst.get('dem_elev_m') is None:
+                        continue
+                    d_lon, d_lat = dst['coordinates']
+                    d_elev = float(dst['dem_elev_m'])
+                    d_basin = dst.get('basin')
+                    th = dst['thresholds_m']
+                    span = (th['alert'] - th['normal']) if (
+                        th.get('alert') is not None and th.get('normal') is not None and th['alert'] > th['normal']
+                    ) else 1.5
+                    cos_l = max(0.2, math.cos(math.radians(d_lat)))
+
+                    best_wave = 0.0
+                    best_meta = None
+                    for u in upstream_sources:
+                        if u['station_code'] == dst['station_code'] or u.get('basin') != d_basin:
+                            continue
+                        elev_diff = float(u['dem_elev_m']) - d_elev
+                        if elev_diff < 4.0:
+                            continue
+                        u_lon, u_lat = u['coordinates']
+                        dist_km = math.hypot((u_lon - d_lon) * 111.32 * cos_l, (u_lat - d_lat) * 110.57)
+                        if dist_km < 2.5 or dist_km > 32.0:
+                            continue
+                        lag_hr = dist_km / 6.0  # typical Selangor flood-wave celerity ~6 km/hr
+                        if lag_hr > horizon * 1.45:
+                            continue
+                        u_sev = {'danger': 1.0, 'warning': 0.72, 'alert': 0.42, 'normal': 0.18}.get(u['current_category'], 0.18)
+                        u_sl = min(0.85, max(0.0, float(u.get('slope_m_hr') or 0.0) / 0.45))
+                        dist_decay = math.exp(-dist_km / 22.0)
+                        arr_w = min(1.0, max(0.25, (horizon + 0.5) / max(0.8, lag_hr)))
+                        wave = min(0.42, (0.55 * u_sev + 0.45 * u_sl) * dist_decay * arr_w * 0.55)
+                        if wave > best_wave:
+                            best_wave = wave
+                            best_meta = (u, dist_km, elev_diff, lag_hr)
+
+                    if best_meta and best_wave >= 0.04:
+                        u, dist_km, elev_diff, lag_hr = best_meta
+                        up_lift = round(min(1.2, best_wave * span), 2)
+                        dst['upstream_lift_m'] = up_lift
+                        dst['projected_level_m'] = round(dst['projected_level_m'] + up_lift, 2)
+                        dst['upstream_note'] = (
+                            f"{u['station_name']} ({dist_km:.1f} km upstream on {d_basin.title()} basin, "
+                            f"+{elev_diff:.0f}m higher · {u['current_category'].title()}, {u['trend_text']}, ~{lag_hr:.1f}h wave lag)"
+                        )
+                        # Re-evaluate threshold crossings after adding upstream flood wave.
+                        pl = dst['projected_level_m']
+                        new_risk = dst['risk_level']
+                        if th.get('danger') is not None and pl >= th['danger']:
+                            new_risk = 'Critical'
+                        elif th.get('warning') is not None and pl >= th['warning'] and RISK_ORDER[new_risk] < RISK_ORDER['High']:
+                            new_risk = 'High'
+                        elif th.get('alert') is not None and pl >= th['alert'] and RISK_ORDER[new_risk] < RISK_ORDER['Elevated']:
+                            new_risk = 'Elevated'
+                        dst['risk_level'] = new_risk
+                        dst['risk_rank'] = RISK_ORDER[new_risk]
+                        if th.get('alert') is not None:
+                            dst['excess_m'] = round(max(0.0, pl - th['alert']), 2)
+                        dst['spread_km'] = _hydraulic_spread_km(
+                            new_risk, pl, th, dst.get('slope_m_hr'), dst['coastal'], dst['flash_flood_prob_pct']
+                        )
 
         # Deduplicate co-located legacy/(F2) stations when ranking.
         stations_out.sort(key=lambda s: (s['risk_rank'], SEVERITY.get(s['current_category'], 0), s['slope_m_hr'] or -9.0), reverse=True)
@@ -1035,6 +1190,8 @@ class FloodForecaster:
                 'Current level': f"{st['water_level_m']:.2f} m ({st['trend_text']})",
                 'Predicted level': f"{st['projected_level_m']:.2f} m ({data['horizon_label']})",
                 'Nearby rain (3 closest)': st['local_rain_text'],
+                'Upcoming Storm Watch': st.get('storm_watch_text') or 'Not loaded',
+                'Upstream river wave': st.get('upstream_note') or f"None active ({st.get('basin', 'River').title()} basin)",
                 '7-day ground wetness': st['api_text'],
                 'Area note': st['catchment_note'],
                 'Last updated': st['observed_at_myt'],
@@ -1864,6 +2021,8 @@ class FloodForecaster:
                 'Time to next limit': st['eta_text'],
                 'Nearby rain (3 closest)': st['local_rain_text'],
                 'Past 3h area rain': f"{st['rain_3h_mm']:.1f} mm (JPS)",
+                'Upcoming Storm Watch': st.get('storm_watch_text') or 'Not loaded',
+                'Upstream river wave': st.get('upstream_note') or f"None active ({st.get('basin', 'River').title()} basin)",
                 '7-day ground wetness': st['api_text'],
                 'Area note': st['catchment_note'],
                 'Official JPS limits': ' · '.join(th_parts) if th_parts else 'Not published',
@@ -1931,6 +2090,9 @@ class FloodForecaster:
                     'trend': s['trend_text'],
                     'eta': s['eta_text'],
                     'local_rain': s['local_rain_text'],
+                    'storm_watch_incoming': s.get('storm_watch_text'),
+                    'upstream_river_wave': s.get('upstream_note'),
+                    'basin': s.get('basin'),
                     'api_7d': s['api_text'],
                     'coastal_zone': s['coastal'],
                     'rain_3h_mm': s['rain_3h_mm'],

@@ -52,8 +52,8 @@ def main():
             collector = news.Collector(store=store)
             x_collector = x_flood.XCollector(store=store, token=x_token, demo=args.x_demo)
             pothole_collector = potholes.PotholeCollector(store=store, places=x_collector.places, token=x_token, demo=args.x_demo)
-            forecaster = FloodForecaster(store=store)
             storm_watch = StormWatchService()
+            forecaster = FloodForecaster(store=store, storm_watch=storm_watch)
             renderer = JpsMap(store)
             local = resources.enter_context(DashboardServer(
                 LOCAL_PORT, store, collector, renderer, x_collector=x_collector,
