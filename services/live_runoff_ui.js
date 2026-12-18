@@ -544,7 +544,11 @@
       b.setAttribute('aria-pressed', String(o.val === minMm));
       b.addEventListener('click', () => {
         minMm = o.val;
-        renderThreshPills();
+        window.__selangorLiveRunoff = {
+    getState: () => ({ enabled, metric, minMm }),
+  };
+
+  renderThreshPills();
         if (enabled) void fetchRunoff();
       });
       threshHost.appendChild(b);
@@ -588,6 +592,7 @@
 
       zoomBtn.disabled = false;
       drawOverlay(data.geojson);
+      window.dispatchEvent(new CustomEvent('selangor:live-runoff-updated', { detail: { enabled, metric, minMm } }));
 
       const mergeTxt = data.merged_basins > 0
         ? ` · <strong style="color:#fcd34d;">${data.merged_basins} merged valley(s)</strong>`
@@ -716,7 +721,11 @@
     btn.addEventListener('click', () => {
       metric = btn.dataset.lrMetric;
       metricBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
-      renderThreshPills();
+      window.__selangorLiveRunoff = {
+    getState: () => ({ enabled, metric, minMm }),
+  };
+
+  renderThreshPills();
       if (enabled) void fetchRunoff();
     });
   });
@@ -738,6 +747,10 @@
     }
   }
   window.addEventListener('selangor:rain-sim-state', (ev) => syncSimBtn(ev.detail));
+
+  window.__selangorLiveRunoff = {
+    getState: () => ({ enabled, metric, minMm }),
+  };
 
   renderThreshPills();
   void refreshLiveBadge();

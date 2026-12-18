@@ -43,6 +43,7 @@ FORECAST_BAR_SCRIPT = Path(__file__).with_name('forecast_bar.js')
 DEM_CONTROL_SCRIPT = Path(__file__).with_name('dem_control.js')
 STORM_WATCH_SCRIPT = Path(__file__).with_name('storm_watch_ui.js')
 LIVE_RUNOFF_SCRIPT = Path(__file__).with_name('live_runoff_ui.js')
+ROAD_IMPACT_SCRIPT = Path(__file__).with_name('road_impact_ui.js')
 DEM_OVERLAY_PNG = Path(__file__).with_name('selangor_dem_overlay.png')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 FORECAST_MAP = {
@@ -56,7 +57,7 @@ LOCAL_FORECAST_MAP = {
 DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
                          '/api/flood-reports/place', '/api/station-map-action',
                          '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking',
-                         '/api/map-visualize', '/api/flood-forecast', '/api/storm-watch'}
+                         '/api/map-visualize', '/api/flood-forecast', '/api/forecast-accuracy', '/api/storm-watch', '/api/road-impact'}
 LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
                                              '/api/flood-reports', '/api/x-flood-reports', '/api/pothole-reports'}
 DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
@@ -119,13 +120,14 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
         self.pothole_collector = pothole_collector
         self.flood_forecaster = flood_forecaster
         self.storm_watch = storm_watch
+        self.road_impact = road_impact
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -422,6 +424,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
         refresh = params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
         self.json(sw.get_payload(scenario=scenario, step=step, force_sync=refresh), compress=True)
 
+    def forecast_accuracy_query(self):
+        forecaster = getattr(self.server, 'flood_forecaster', None)
+        if forecaster is None:
+            self.json({'ready': False, 'error': 'Flood forecaster unavailable.'}, status=503)
+            return
+        self.json(forecaster.accuracy_summary(), compress=True)
+
     def live_rain_runoff_query(self, query):
         forecaster = getattr(self.server, 'flood_forecaster', None)
         if forecaster is None:
@@ -432,6 +441,73 @@ class DashboardHandler(BaseHTTPRequestHandler):
         min_mm = params.get('min_mm', ['11' if metric != 'today' else '20'])[0]
         count_only = params.get('count_only', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
         self.json(forecaster.live_rain_runoff(metric=metric, min_mm=min_mm, count_only=count_only), compress=True)
+
+    def road_impact_query(self, query, *, compact=False):
+        ri = getattr(self.server, 'road_impact', None)
+        forecaster = getattr(self.server, 'flood_forecaster', None)
+        if ri is None or not ri.ready:
+            self.json({'ready': False, 'error': 'Road impact service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=12)
+        mode = params.get('mode', ['live'])[0].strip().lower()
+        if mode == 'facilities':
+            inc_sh = params.get('shelters', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+            self.json(ri.baseline_facilities_geojson(include_shelters=inc_sh), compress=True)
+            return
+        if forecaster is None:
+            self.json({'ready': False, 'error': 'Flood forecaster unavailable.'}, status=503)
+            return
+
+        if mode == 'simulate':
+            wetness = params.get('wetness', ['live'])[0]
+            horizon = params.get('horizon', ['3'])[0]
+            raw_spots = params.get('spots', [''])[0].strip()
+            spots = []
+            for part in raw_spots.split(';')[:12]:
+                bits = [b.strip() for b in part.split(',')]
+                if len(bits) >= 2:
+                    lo, la = point(bits[0], bits[1])
+                    if lo is not None and la is not None:
+                        try:
+                            rn = float(bits[2]) if len(bits) >= 3 else 45.0
+                        except ValueError:
+                            rn = 45.0
+                        spots.append({'lon': lo, 'lat': la, 'rain': rn})
+            if not spots:
+                res = ri.evaluate_flood_geojson({'type': 'FeatureCollection', 'features': []}, source_mode='simulate', source_label='Simulate Rain (no spots placed)')
+            else:
+                sim = forecaster.simulate_rain_multi(spots, wetness_mode=wetness, horizon=horizon)
+                s_sum = sim.get('summary') or {}
+                res = ri.evaluate_flood_geojson(
+                    sim.get('geojson'),
+                    source_mode='simulate',
+                    source_label=f"Simulate Rain ({len(spots)} spot{'s' if len(spots) != 1 else ''})",
+                    default_risk=s_sum.get('risk_level') or 'High',
+                    max_depth_m=s_sum.get('max_depth_m'),
+                )
+        elif mode == 'forecast':
+            horizon = params.get('horizon', ['3'])[0]
+            fc = forecaster.districts_geojson(horizon=horizon, demo=False)
+            res = ri.evaluate_flood_geojson(
+                fc,
+                source_mode='forecast',
+                source_label=f"1–6h Flood Forecast ({'Now' if str(horizon) == '0' else f'+{horizon}h'})",
+                default_risk='High',
+            )
+        else:
+            metric = params.get('metric', ['1h'])[0]
+            min_mm = params.get('min_mm', ['11' if metric != 'today' else '20'])[0]
+            lr = forecaster.live_rain_runoff(metric=metric, min_mm=min_mm, count_only=False)
+            res = ri.evaluate_flood_geojson(
+                lr.get('geojson'),
+                source_mode='live',
+                source_label=f"Live Rain Runoff ({'Today' if metric == 'today' else 'Last 1h'} ≥ {min_mm} mm)",
+                default_risk=lr.get('overall_risk') or 'Elevated',
+            )
+
+        if compact:
+            res = {k: v for k, v in res.items() if k != 'geojson'}
+        self.json(res, compress=True)
 
     def saved_feed(self, feed):
         saved = self.server.store.latest(feed)
@@ -542,6 +618,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, STORM_WATCH_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/live-runoff.js' and LIVE_RUNOFF_SCRIPT.is_file():
             self.send(200, LIVE_RUNOFF_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/road-impact.js' and ROAD_IMPACT_SCRIPT.is_file():
+            self.send(200, ROAD_IMPACT_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
             self.send_dem_png()
         elif resource == '/api/elevation':
@@ -552,6 +630,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.live_rain_runoff_query(query)
         elif resource == '/api/storm-watch':
             self.storm_watch_query(query)
+        elif resource == '/api/road-impact':
+            self.road_impact_query(query)
+        elif resource == '/api/forecast-accuracy':
+            self.forecast_accuracy_query()
         elif resource == '/geolibre-runtime-config.js':
             # GeoLibre deliberately excludes runtime config from the PWA precache.
             config = self.server.web_dist / 'geolibre-runtime-config.js'
@@ -588,8 +670,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.simulate_rain_query(query)
         elif path == '/api/live-rain-runoff':
             self.live_rain_runoff_query(query)
+        elif path == '/api/forecast-accuracy':
+            self.forecast_accuracy_query()
         elif path == '/api/storm-watch':
             self.storm_watch_query(query)
+        elif path == '/api/road-impact':
+            self.road_impact_query(query)
+        elif path == '/api/forecast-accuracy':
+            self.forecast_accuracy_query()
         elif path == '/map/potholes.geojson':
             self.pothole_map(public_origin=self.full_web_origin())
         elif path.startswith('/map/pothole-photo/'):
@@ -765,12 +853,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if district is not None and district not in DISTRICTS:
                 raise ValueError('Use a Selangor district, Kuala Lumpur, Putrajaya, or omit for all areas.')
             self.json(self.server.flood_forecaster.api_summary(horizon=horizon, district=district))
+        elif path == '/api/forecast-accuracy':
+            self.forecast_accuracy_query()
         elif path == '/api/storm-watch':
             sw = getattr(self.server, 'storm_watch', None)
             if sw is None:
                 raise ValueError('Storm Watch AI ensemble service is unavailable.')
             raw_district = args.get('district', [''])[0].strip()
             self.json(sw.api_summary(district=raw_district or None))
+        elif path == '/api/road-impact':
+            self.road_impact_query(query, compact=True)
         elif path == '/api/map-visualize':
             mode = args.get('mode', [''])[0].strip().lower()
             raw_district = args.get('district', [''])[0].strip()

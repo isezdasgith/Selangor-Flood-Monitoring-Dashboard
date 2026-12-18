@@ -21,6 +21,7 @@ from flood_ml import PooledFloodML, compute_api_7d, idw_nearest_rain, is_coastal
 from monitoring_queries import SEVERITY, number, snapshot_record
 from monitoring_store import MYT, point, station_code, station_district, station_snapshot, utc_now
 from selangor_dem import SelangorDEM, rings_to_geojson_geometry
+from tide_service import TideService
 
 
 ROOT = Path(__file__).resolve().parent
@@ -287,12 +288,13 @@ def _fraction_to_alert(st):
 
 
 def _is_notable_watch_station(st, include_spikes=False):
-    """Adaptive visibility filter: always show Elevated+, or Low gauges with a real surge / high-water climb."""
+    """Adaptive visibility filter: always show Elevated+, or Low gauges with a real non-tidal surge / high-water climb."""
     if st.get('risk_rank', 0) >= 1:
         return True
     if include_spikes and st.get('sensor_spike'):
         return True
-    slope = st.get('slope_m_hr')
+    # For empirically tidal gauges below Alert, use the non-tidal (rain/surge) slope so normal dry tides don't clutter the map.
+    slope = st.get('non_tidal_slope_m_hr') if st.get('is_tidal') else st.get('slope_m_hr')
     if slope is None:
         return False
     if slope >= RISING_WATCH_FAST_SLOPE:
@@ -445,9 +447,10 @@ def _next_threshold_eta(level, thresholds, slope):
 class FloodForecaster:
     """Computes cached 1-6h hybrid flood risk forecasts from live PostGIS JPS telemetry + IDW/API + Pooled ML + Storm Watch + upstream river linking."""
 
-    def __init__(self, store, *, project_path=PROJECT_PATH, storm_watch=None):
+    def __init__(self, store, *, project_path=PROJECT_PATH, storm_watch=None, tide_service=None):
         self.store = store
         self.storm_watch = storm_watch
+        self.tide = tide_service or TideService(auto_fetch=True)
         self.geometries, self.project_station_coords, self.river_segments = _load_project_geometries(project_path)
         self.ml = PooledFloodML()
         self.dem = SelangorDEM()
@@ -456,6 +459,55 @@ class FloodForecaster:
         self._computed_at = {}
         self._db_station_coords = {}
         self._db_coords_fetched_mono = 0.0
+        self._stuck_sensors = {}
+        self._stuck_checked_mono = 0.0
+
+    def _detect_stuck_sensors(self, now_utc):
+        """WMO / Nevo et al. (2022) flatline QC: flag sensors stuck within <= 1 cm across >= 18h (>= 8 readings)."""
+        now_mono = time.monotonic()
+        if self.store is None:
+            return {}
+        if now_mono - self._stuck_checked_mono < 600.0 and self._stuck_checked_mono > 0.0:
+            return self._stuck_sensors
+        since = now_utc - timedelta(hours=24)
+        stuck = {}
+        try:
+            with self.store.connect() as db:
+                rows = db.execute('''
+                    SELECT UPPER(station_code) AS code,
+                           COUNT(*) AS n,
+                           EXTRACT(EPOCH FROM (MAX(observed_at) - MIN(observed_at))) / 3600.0 AS span_h,
+                           MIN((payload->>'waterLevel')::double precision) AS min_v,
+                           MAX((payload->>'waterLevel')::double precision) AS max_v
+                    FROM selangor_monitoring.jps_records
+                    WHERE feed IN ('water', 'territories-water')
+                      AND observed_at >= %s AND observed_at <= %s
+                      AND payload->>'waterLevel' ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                      AND (payload->>'waterLevel')::double precision > -900
+                    GROUP BY UPPER(station_code)
+                    HAVING COUNT(*) >= 8
+                       AND EXTRACT(EPOCH FROM (MAX(observed_at) - MIN(observed_at))) >= 18 * 3600
+                       AND (MAX((payload->>'waterLevel')::double precision) - MIN((payload->>'waterLevel')::double precision)) <= 0.01
+                ''', (since, now_utc)).fetchall()
+            for r in rows:
+                stuck[r['code']] = {
+                    'readings': int(r['n']),
+                    'span_hours': round(float(r['span_h']), 1),
+                    'stuck_val': round(float(r['max_v']), 2),
+                }
+        except Exception:
+            return self._stuck_sensors
+        self._stuck_sensors = stuck
+        self._stuck_checked_mono = now_mono
+        return stuck
+
+    def accuracy_summary(self):
+        """Return chronological holdout verification scorecard + live Port Klang tide status."""
+        return {
+            'ready': True,
+            'model': self.ml.scorecard(),
+            'tide': self.tide.current_summary(),
+        }
 
     def _recent_district_rain_3h(self, now_utc):
         """Observed 3-hour cumulative catchment rainfall per district from JPS rain gauges."""
@@ -488,6 +540,10 @@ class FloodForecaster:
     def _build_forecast(self, horizon, now_utc=None):
         now_utc = now_utc or utc_now()
         now_myt = now_utc.astimezone(MYT)
+        now_ts = now_utc.timestamp()
+        self.tide.ensure_fresh()
+        tide_summary = self.tide.current_summary(now_utc)
+        stuck_sensors = self._detect_stuck_sensors(now_utc)
         feeds = self.store.feeds() if self.store is not None else {}
         rain_3h_by_district = self._recent_district_rain_3h(now_utc)
 
@@ -583,8 +639,9 @@ class FloodForecaster:
             cat = rec['category'] or 'normal'
             station_samples = series_by_code.get(code_upper, [])
             spike = _detect_single_reading_spike(station_samples)
-            slope_3h = None if spike else _ols_slope_m_per_hr(station_samples)
-            slope_1h = None if spike else _recent_1h_slope(station_samples)
+            stuck = stuck_sensors.get(code_upper) if cat in ('alert', 'warning', 'danger') else None
+            slope_3h = None if (spike or stuck) else _ols_slope_m_per_hr(station_samples)
+            slope_1h = None if (spike or stuck) else _recent_1h_slope(station_samples)
             slope = slope_3h if slope_3h is not None else slope_1h
             accel = (round(slope_1h - slope_3h, 3) if (slope_1h is not None and slope_3h is not None) else 0.0)
 
@@ -599,12 +656,25 @@ class FloodForecaster:
 
             dist_3h_rain = rain_3h_by_district.get(dist, 0.0)
             local_3h = round(max(local_1h or 0.0, dist_3h_rain), 1)
-            coastal = is_coastal_gauge(dist, thresholds, level)
+            tc = self.ml.tidal_coupling(code_upper)
+            is_tidal = bool(tc and self.tide.ready)
+            coastal = is_tidal or is_coastal_gauge(dist, thresholds, level)
+            if is_tidal:
+                tide_delta_exp = tc['alpha'] * self.tide.delta(now_ts, horizon, lag_hours=tc['lag_h']) if horizon > 0 else 0.0
+                tide_slope_exp = tc['alpha'] * self.tide.slope_1h(now_ts, lag_hours=tc['lag_h'])
+                raw_s1 = slope_1h if slope_1h is not None else (slope or 0.0)
+                non_tidal_s1 = max(-1.5, min(1.5, round(raw_s1 - tide_slope_exp, 3)))
+            else:
+                tide_delta_exp = 0.0
+                tide_slope_exp = 0.0
+                non_tidal_s1 = slope_1h if slope_1h is not None else (slope or 0.0)
             margin = None if spike else _threshold_margin(level, thresholds)
             s_norm = None if spike else _normalized_stage_nd(level, thresholds)
             mfd_ok = _mfd_confirmed(station_samples, thresholds.get('alert')) if cat in ('alert', 'warning', 'danger') else None
 
             ml_pred = None
+            sw_info = None
+            future_rain_lift = 0.0
             if spike:
                 proj_level = spike['baseline_m']
                 risk = 'Low'
@@ -612,29 +682,46 @@ class FloodForecaster:
                 eta_text = 'Awaiting second consecutive reading to confirm'
                 trend_text = f"Unconfirmed {spike['delta_m']:+.2f} m jump in {spike['dt_min']}m (prev {spike['baseline_m']:.2f} m)"
                 mfd_text = 'Unconfirmed sudden jump (monitoring)'
+            elif stuck:
+                proj_level = round(level, 2)
+                risk = 'Low'
+                next_thresh, eta_hrs = None, None
+                eta_text = 'Sensor reading frozen — excluded from flood alerts'
+                trend_text = f"Flatlined at {stuck['stuck_val']:.2f} m ({stuck['readings']} identical readings over {stuck['span_hours']:.0f}h)"
+                mfd_text = f"Suspected stuck/frozen JPS sensor ({stuck['span_hours']:.0f}h flatline)"
             else:
-                # Physics/IDW/API stage projection driven purely by observed JPS trends & catchment rain.
-                effective_hours = min(float(horizon), 4.0) * 0.85 if horizon > 0 else 0.0
-                # Use faster of 3h trend and recent 1h acceleration when rain is actively falling.
-                eff_slope = max(0.0, slope or 0.0)
-                if slope_1h is not None and slope_1h > eff_slope and (local_1h >= 5.0 or local_3h >= 12.0):
-                    eff_slope = 0.5 * eff_slope + 0.5 * slope_1h
-                trend_lift = eff_slope * effective_hours
+                # Tide-aware, exponentially saturating bidirectional physics projection:
+                # - Starts coastal/tidal gauges from exact Port Klang astronomical tide delta (no linear tide blowup)
+                # - Allows receding rivers to fall conservatively (fixes old max(0, slope) upward bias)
+                # - Saturates rising trends smoothly with tau=1.2h and damps dry background noise
+                eff_h = 1.2 * (1.0 - math.exp(-float(horizon) / 1.2)) if horizon > 0 else 0.0
+                sl_use = non_tidal_s1 if is_tidal else (
+                    0.5 * (slope_1h if slope_1h is not None else (slope or 0.0)) + 0.5 * (slope or 0.0)
+                )
+                is_dry_local = (local_1h or 0.0) < 2.0 and local_3h < 5.0
+                if horizon <= 0:
+                    non_tidal_lift = 0.0
+                elif sl_use < 0.0:
+                    rec_drop = 0.50 * sl_use * eff_h
+                    normal_lim = thresholds.get('normal')
+                    if normal_lim is not None and level + tide_delta_exp + rec_drop < normal_lim:
+                        rec_drop = min(0.0, normal_lim - (level + tide_delta_exp))
+                    non_tidal_lift = rec_drop
+                else:
+                    damp = 0.30 if (coastal and is_dry_local) else (0.40 if is_dry_local else 0.68)
+                    non_tidal_lift = damp * sl_use * eff_h
+
                 span = (thresholds['alert'] - thresholds['normal']) if (
                     thresholds.get('alert') is not None and thresholds.get('normal') is not None and thresholds['alert'] > thresholds['normal']
                 ) else None
-                # Wet/saturated catchment (high 7-day API) converts more recent rainfall into downstream runoff.
                 api_factor = 1.25 if (local_api or 0.0) >= 85.0 else (1.12 if (local_api or 0.0) >= 45.0 else 1.0)
                 rain_lift = 0.0
                 if horizon > 0 and span is not None and ((local_1h or 0.0) >= 6.0 or local_3h >= 15.0):
-                    # Observed catchment rainfall still routing downstream over the 1-6h concentration window.
                     forcing = 0.65 * local_3h + 0.85 * (local_1h or 0.0)
-                    rain_lift = min(0.38 * span, (forcing / 50.0) * 0.35 * span * api_factor)
+                    rain_lift = min(0.32 * span, (forcing / 50.0) * 0.28 * span * api_factor)
 
                 # Nevo et al. (2022) Hindcast + Forecast coupling: pull upcoming Storm Watch rain for +1h/+3h/+6h.
                 # Kept conservative: only >= 7.0 mm/6h (JPS Moderate+) adds future river lift so light showers never cause false alarms.
-                sw_info = None
-                future_rain_lift = 0.0
                 if horizon > 0 and self.storm_watch is not None and rec['coordinates']:
                     try:
                         sw_info = self.storm_watch.forecast_rain_at(
@@ -649,15 +736,19 @@ class FloodForecaster:
                     sw_frac = min(0.42, ((sw_p50 - 5.5) / 28.0) * 0.42) * h_scale * api_factor
                     future_rain_lift = min(0.42 * span, sw_frac * span)
 
-                physics_proj = level + trend_lift + rain_lift + future_rain_lift
+                physics_proj = level + tide_delta_exp + non_tidal_lift + rain_lift + future_rain_lift
 
-                # Pooled ML hybrid prediction (Ridge delta + calibrated Logistic Alert probability).
+                # Tide-aware split Ridge + calibrated Logistic Alert probability (v2).
                 if horizon > 0 and s_norm is not None and thresholds.get('alert') is not None:
                     base = thresholds['normal'] if (thresholds.get('normal') is not None and thresholds['normal'] < thresholds['alert']) else thresholds['alert'] - 1.0
-                    dist_to_alert = max(-3.0, min(2.5, (level - thresholds['alert']) / max(0.3, thresholds['alert'] - base)))
+                    span_na = max(0.3, thresholds['alert'] - base)
+                    dist_to_alert = max(-3.0, min(2.5, (level - thresholds['alert']) / span_na))
+                    tidal_dist_to_alert = max(-3.0, min(2.5, (level + tide_delta_exp - thresholds['alert']) / span_na))
                     ml_pred = self.ml.predict(horizon, {
                         's_norm': s_norm,
                         'dist_to_alert': dist_to_alert,
+                        'tidal_dist_to_alert': tidal_dist_to_alert,
+                        'non_tidal_slope_1h': non_tidal_s1,
                         'slope_1h': slope_1h if slope_1h is not None else (slope or 0.0),
                         'slope_3h': slope_3h if slope_3h is not None else (slope or 0.0),
                         'accel': accel,
@@ -665,12 +756,15 @@ class FloodForecaster:
                         'local_rain_3h': local_3h,
                         'local_rain_today': local_today or 0.0,
                         'api_7d': local_api or 0.0,
+                        'tide_delta_expected': tide_delta_exp,
+                        'is_tidal': 1.0 if is_tidal else 0.0,
                         'coastal_flag': 1.0 if coastal else 0.0,
                     })
 
                 if ml_pred and ml_pred.get('delta_m') is not None:
-                    ml_proj = level + ml_pred['delta_m']
-                    proj_level = round(0.60 * physics_proj + 0.40 * ml_proj, 2)
+                    ml_proj = level + ml_pred['delta_m'] + future_rain_lift
+                    # Skill-verified v2 split ML beats persistence by 34-61%, so weight it 75/25 with damped physics.
+                    proj_level = round(0.25 * physics_proj + 0.75 * ml_proj, 2)
                 else:
                     proj_level = round(physics_proj, 2)
 
@@ -680,25 +774,36 @@ class FloodForecaster:
 
                 ml_prob = ml_pred.get('alert_prob_pct') if ml_pred else None
                 wet_boost = (local_api or 0.0) >= 85.0
+                surge_slope = non_tidal_s1 if is_tidal else (slope or 0.0)
+                receding_clear = (
+                    horizon > 0
+                    and thresholds.get('alert') is not None
+                    and proj_level <= thresholds['alert'] - 0.15
+                    and (local_1h or 0.0) < 5.0
+                    and local_3h < 12.0
+                    and future_rain_lift <= 0.0
+                    and (ml_prob is None or ml_prob < 40.0)
+                )
                 if (cat == 'danger'
                         or (horizon > 0 and _crosses('danger'))
-                        or (cat == 'warning' and ((slope is not None and slope >= 0.12) or (local_1h or 0.0) >= 20.0))):
+                        or (cat == 'warning' and (surge_slope >= 0.12 or (local_1h or 0.0) >= 20.0))):
                     risk = 'Critical'
-                elif (cat == 'warning'
+                elif ((cat == 'warning' and not receding_clear)
                         or (horizon > 0 and _crosses('warning'))
-                        or (cat == 'alert' and ((slope is not None and slope >= 0.05) or (local_1h or 0.0) >= 12.0 or local_3h >= 25.0))
+                        or (cat == 'alert' and not receding_clear and (surge_slope >= 0.05 or (local_1h or 0.0) >= 12.0 or local_3h >= 25.0))
                         or (margin is not None and margin >= 0.85 and horizon > 0 and ((local_1h or 0.0) >= 15.0 or (wet_boost and local_3h >= 20.0)))):
                     risk = 'High'
-                elif (cat == 'alert'
+                elif ((cat == 'alert' and not receding_clear)
                         or (horizon > 0 and _crosses('alert'))
                         or (ml_prob is not None and ml_prob >= 65.0 and horizon > 0)
-                        or (slope is not None and slope >= 0.08 and ((local_1h or 0.0) >= 8.0 or local_3h >= 15.0))
+                        or (surge_slope >= 0.08 and ((local_1h or 0.0) >= 8.0 or local_3h >= 15.0))
                         or (margin is not None and margin >= 0.72 and horizon > 0 and ((local_1h or 0.0) >= 12.0 or local_3h >= 22.0))):
                     risk = 'Elevated'
                 else:
                     risk = 'Low'
 
-                next_thresh, eta_hrs = _next_threshold_eta(level, thresholds, eff_slope if eff_slope > 0 else slope)
+                eta_slope = non_tidal_s1 if (is_tidal and tide_delta_exp <= 0.05) else (sl_use if sl_use > 0 else slope)
+                next_thresh, eta_hrs = _next_threshold_eta(level, thresholds, eta_slope)
                 if cat in ('alert', 'warning', 'danger'):
                     eta_text = f'Currently at {cat.title()}' + (f' · {next_thresh.title()} in ~{eta_hrs}h' if next_thresh and eta_hrs else '')
                 elif next_thresh and eta_hrs:
@@ -725,10 +830,24 @@ class FloodForecaster:
                 f"{local_1h:.1f} mm/h · {local_today:.1f} mm today (nearest {local_rain['nearest_km']} km)"
                 if local_rain else f"{dist_hour_max:.1f} mm/h · {dist_today_max:.1f} mm today (district max)"
             )
-            catchment_note = (
-                'Coastal / tidal area — water can rise during high tide even with little rain'
-                if coastal else 'Inland river area'
-            )
+            if is_tidal:
+                t_state = tide_summary.get('state', 'Tidal') if tide_summary.get('ready') else 'Tidal'
+                t_h_str = f"{tide_summary['height_m']:+.2f} m MSL" if tide_summary.get('ready') else ''
+                shift_str = f" · expected {tide_delta_exp:+.2f} m tidal shift (+{horizon}h)" if horizon > 0 else ''
+                tide_note = f"Port Klang {t_state.lower()} ({t_h_str}) · gauge coupling r={tc['r']:.2f} (lag {tc['lag_h']:+.1f}h){shift_str}"
+                if (local_1h or 0.0) < 2.0 and local_3h < 5.0:
+                    catchment_note = 'Tidal river gauge — driven mainly by Port Klang ocean tide right now (dry local catchment)'
+                else:
+                    catchment_note = 'Tidal river gauge — active rain + ocean tide (compound flood watch)'
+            elif coastal:
+                tide_note = (
+                    f"Port Klang {tide_summary.get('state', 'tide').lower()} ({tide_summary['height_m']:+.2f} m MSL)"
+                    if tide_summary.get('ready') else 'Coastal zone'
+                )
+                catchment_note = 'Coastal / tidal area — water can rise during high tide even with little rain'
+            else:
+                tide_note = 'Inland river (non-tidal)'
+                catchment_note = 'Inland river area'
 
             flash_prob, flash_text = _compute_flash_flood_prob(
                 local_1h, local_3h, slope_1h, slope_3h, accel, local_api, s_norm, horizon
@@ -775,13 +894,18 @@ class FloodForecaster:
                 'coordinates': rec['coordinates'],
                 'risk_level': risk,
                 'risk_rank': RISK_ORDER[risk],
-                'current_category': 'normal' if spike else cat,
+                'current_category': 'normal' if (spike or stuck) else cat,
                 'sensor_spike': spike,
+                'sensor_stuck': stuck,
                 'mfd_text': mfd_text,
                 'water_level_m': round(level, 2),
                 'projected_level_m': proj_level,
                 's_norm_pct': round(max(0.0, s_norm) * 100.0) if s_norm is not None else None,
                 'slope_m_hr': slope,
+                'non_tidal_slope_m_hr': non_tidal_s1,
+                'is_tidal': is_tidal,
+                'tide_delta_m': round(tide_delta_exp, 2),
+                'tide_note': tide_note,
                 'accel_m_hr': accel,
                 'trend_text': trend_text,
                 'eta_text': eta_text,
@@ -997,6 +1121,7 @@ class FloodForecaster:
             'horizon_label': horizon_label(horizon),
             'updated_myt': now_myt.strftime('%d %b %Y, %H:%M MYT'),
             'ml_model_trained_at': (self.ml.artifact or {}).get('trained_at_myt'),
+            'tide_summary': tide_summary,
             'disclaimer': DISCLAIMER,
             'districts': districts_out,
             'stations': dedup_stations,
@@ -1192,6 +1317,7 @@ class FloodForecaster:
                 'Nearby rain (3 closest)': st['local_rain_text'],
                 'Upcoming Storm Watch': st.get('storm_watch_text') or 'Not loaded',
                 'Upstream river wave': st.get('upstream_note') or f"None active ({st.get('basin', 'River').title()} basin)",
+                'Port Klang tide': st.get('tide_note') or 'Inland river (non-tidal)',
                 '7-day ground wetness': st['api_text'],
                 'Area note': st['catchment_note'],
                 'Last updated': st['observed_at_myt'],
@@ -2023,6 +2149,7 @@ class FloodForecaster:
                 'Past 3h area rain': f"{st['rain_3h_mm']:.1f} mm (JPS)",
                 'Upcoming Storm Watch': st.get('storm_watch_text') or 'Not loaded',
                 'Upstream river wave': st.get('upstream_note') or f"None active ({st.get('basin', 'River').title()} basin)",
+                'Port Klang tide': st.get('tide_note') or 'Inland river (non-tidal)',
                 '7-day ground wetness': st['api_text'],
                 'Area note': st['catchment_note'],
                 'Official JPS limits': ' · '.join(th_parts) if th_parts else 'Not published',
@@ -2055,6 +2182,8 @@ class FloodForecaster:
             'horizon_label': data['horizon_label'],
             'updated_myt': data['updated_myt'],
             'ml_model_trained_at': data.get('ml_model_trained_at'),
+            'port_klang_tide': data.get('tide_summary'),
+            'model_verification': self.ml.scorecard(),
             'disclaimer': data['disclaimer'],
             'districts': [
                 {

@@ -1,7 +1,7 @@
 (() => {
   const root = document.getElementById('selangor-hermes');
   const panel = root.querySelector('aside');
-  const open = root.querySelector('[data-hermes-open]');
+  const open = root.querySelector('[data-hermes-open]') || document.querySelector('[data-hermes-open]');
   const close = root.querySelector('[data-hermes-close]');
   const log = root.querySelector('[role="log"]');
   const status = root.querySelector('[role="status"]');
@@ -114,7 +114,7 @@
 
   function showChat(visible, focus = false) {
     panel.hidden = !visible;
-    open.hidden = visible;
+    open.hidden = false;
     open.setAttribute('aria-expanded', String(visible));
     if (focus) (visible ? close : open).focus();
   }
@@ -311,7 +311,7 @@
     return entry;
   }
 
-  open.addEventListener('click', () => showChat(true, true));
+  open.addEventListener('click', () => showChat(panel.hidden, true));
   close.addEventListener('click', () => showChat(false, true));
   panel.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
@@ -375,5 +375,5 @@
     send.disabled = true;
     clear.disabled = true;
   }
-  showChat(matchMedia('(min-width: 900px) and (min-height: 580px)').matches);
+  showChat(false);
 })();

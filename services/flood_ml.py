@@ -1,10 +1,12 @@
-"""Pooled tabular ML (Ridge + Balanced Logistic Regression) for 1-6h Selangor flood forecasting.
+"""Tide-aware Pooled & Split Tabular ML (Ridge + Balanced Logistic Regression) for 1-6h Selangor flood forecasting.
 
 Grounded in operational FEWS literature:
 - Nevo et al. (2022): data validation + stage delta forecasting
 - Snieder, Alobaidi & Khan (2025): threshold exceedance classification + Minimum Flood Duration (MFD) + class balancing
 - Munoz et al. (2021): regularized linear/logistic models for stable short-term multi-state warning on limited records
 - Asri & Mahmud (2025): Antecedent Precipitation Index (API) + local rainfall-runoff coupling
+- Selangor estuarine tidal decomposition: station-specific Port Klang sea-level coupling (alpha, lag_h) so normal
+  astronomical tides are separated from rainfall-driven river surges and compound coastal floods.
 """
 
 from collections import defaultdict
@@ -16,25 +18,29 @@ from pathlib import Path
 import numpy as np
 
 from monitoring_queries import number, water_thresholds
-from monitoring_store import MYT, point, station_district
+from monitoring_store import MYT, station_district
+from tide_service import TideService
 
 
 ROOT = Path(__file__).resolve().parent
 MODEL_PATH = ROOT / 'flood_ml_model.json'
 HORIZONS = (1, 3, 6)
 FEATURE_NAMES = (
-    's_norm',          # (level - normal) / (danger - normal)
-    'dist_to_alert',   # (level - alert) / max(0.3, alert - normal)
-    'slope_1h',        # recent 1h rise rate (m/hr)
-    'slope_3h',        # 3h rise rate (m/hr)
-    'accel',           # slope_1h - slope_3h (surge acceleration)
-    'local_rain_1h',   # IDW nearest-3 rain gauges last hour (mm)
-    'local_rain_3h',   # observed catchment rainfall over past 3 hours (mm)
-    'local_rain_today',# IDW nearest-3 rain gauges today (mm)
-    'api_7d',          # decayed 7-day Antecedent Precipitation Index (mm)
-    'coastal_flag',    # 1.0 for low-elevation estuarine/tidal gauges, else 0.0
+    's_norm',               # (level - normal) / (danger - normal)
+    'dist_to_alert',        # (level - alert) / max(0.3, alert - normal)
+    'tidal_dist_to_alert',  # (level + tide_delta_expected - alert) / max(0.3, alert - normal)
+    'non_tidal_slope_1h',   # observed 1h slope minus astronomical tide slope (m/hr)
+    'slope_3h',             # 3h rise rate (m/hr)
+    'accel',                # slope_1h - slope_3h (surge acceleration)
+    'local_rain_1h',        # IDW nearest-3 rain gauges last hour (mm)
+    'local_rain_3h',        # observed catchment rainfall over past 3 hours (mm)
+    'local_rain_today',     # IDW nearest-3 rain gauges today (mm)
+    'api_7d',               # decayed 7-day Antecedent Precipitation Index (mm)
+    'tide_delta_expected',  # alpha_s * (tide(t + H - lag_s) - tide(t - lag_s)) in meters
+    'is_tidal',             # 1.0 if station has empirically verified Port Klang tidal coupling
 )
 COASTAL_DISTRICTS = {'KLANG', 'KUALA SELANGOR', 'SABAK BERNAM', 'KUALA LANGAT', 'SEPANG'}
+TIDAL_LAG_CANDIDATES = (-0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
 
 
 def is_coastal_gauge(district_upper, thresholds, level):
@@ -49,7 +55,6 @@ def compute_api_7d(previous_readings, today_mm=0.0, decay=0.85):
     total = max(0.0, float(today_mm or 0.0))
     if not isinstance(previous_readings, list):
         return round(total, 1)
-    # JPS previousReadings are usually oldest->newest or newest->oldest; parse dates when available.
     dated = []
     for idx, item in enumerate(previous_readings):
         if not isinstance(item, dict):
@@ -67,7 +72,6 @@ def compute_api_7d(previous_readings, today_mm=0.0, decay=0.85):
                 pass
         dated.append((ts or datetime(2000, 1, 1) + timedelta(days=idx), val))
     dated.sort(key=lambda x: x[0], reverse=True)
-    # Skip index 0 if it duplicates today's figure when date matches, apply decay k^(d+1).
     for age_idx, (_, val) in enumerate(dated[:7], start=1):
         total += (decay ** age_idx) * val
     return round(total, 1)
@@ -93,7 +97,6 @@ def idw_nearest_rain(target_xy, rain_points, k=3, max_km=18.0):
     scored.sort(key=lambda x: x[0])
     chosen = scored[:k]
     weights = [1.0 / (d ** 1.5) for d, _ in chosen]
-    wsum = sum(weights)
 
     def wavg(field):
         num, den = 0.0, 0.0
@@ -140,19 +143,30 @@ def _predict_ridge(model, X):
     return w[0] + Xs @ w[1:]
 
 
+def _select_and_fit_ridge(X_tr, y_tr, X_full, y_full, alphas=(15.0, 75.0, 300.0, 1500.0, 6000.0)):
+    val_split = max(10, int(len(X_tr) * 0.8))
+    best_alpha, best_val = 200.0, float('inf')
+    for cand_alpha in alphas:
+        cand = _fit_ridge(X_tr[:val_split], y_tr[:val_split], alpha=cand_alpha)
+        val_rmse = _metrics_reg(y_tr[val_split:], _predict_ridge(cand, X_tr[val_split:]))['rmse']
+        if val_rmse < best_val:
+            best_val, best_alpha = val_rmse, cand_alpha
+    eval_model = _fit_ridge(X_tr, y_tr, alpha=best_alpha)
+    full_model = _fit_ridge(X_full, y_full, alpha=best_alpha)
+    return eval_model, full_model, best_alpha
+
+
 def _sigmoid(z):
     return 1.0 / (1.0 + np.exp(-np.clip(z, -25.0, 25.0)))
 
 
 def _fit_balanced_logistic(X, y, l2=10.0, max_iter=35):
-    """L2-regularized Logistic Regression via IRLS (Newton-Raphson) with mild imbalance weighting
-    and post-hoc prior calibration so output probabilities remain true calibrated probabilities."""
+    """L2-regularized Logistic Regression via IRLS with mild imbalance weighting + King & Zeng prior correction."""
     Xs, mean, std = _standardize(X)
     Xb = np.column_stack([np.ones(len(Xs)), Xs])
     y = y.astype(float)
     pos = max(1.0, float(y.sum()))
     neg = max(1.0, float(len(y) - pos))
-    # Moderate sqrt weighting improves minority recall without distorting probabilities.
     pos_weight = min(4.0, math.sqrt(neg / pos))
     sample_w = np.where(y > 0.5, pos_weight, 1.0)
     sample_w /= sample_w.mean()
@@ -172,7 +186,6 @@ def _fit_balanced_logistic(X, y, l2=10.0, max_iter=35):
         w -= step
         if float(np.max(np.abs(step))) < 1e-5:
             break
-    # Recalibrate intercept back to true empirical prior odds (King & Zeng prior correction).
     w[0] -= math.log(pos_weight)
     return {
         'weights': w.tolist(),
@@ -191,10 +204,13 @@ def _predict_logistic(model, X):
 
 
 def _metrics_reg(y_true, y_pred):
+    if len(y_true) == 0:
+        return {'rmse': None, 'mae': None, 'bias': None}
     err = y_pred - y_true
     rmse = float(np.sqrt(np.mean(err ** 2)))
     mae = float(np.mean(np.abs(err)))
-    return {'rmse': round(rmse, 4), 'mae': round(mae, 4)}
+    bias = float(np.mean(err))
+    return {'rmse': round(rmse, 4), 'mae': round(mae, 4), 'bias': round(bias, 4)}
 
 
 def _metrics_cls(y_true, probs, threshold=0.5):
@@ -210,19 +226,54 @@ def _metrics_cls(y_true, probs, threshold=0.5):
         'precision': round(prec, 3),
         'recall': round(rec, 3),
         'f1': round(f1, 3),
+        'tp': tp,
+        'fp': fp,
+        'fn': fn,
         'positives': int(y.sum()),
         'predicted_positives': int(pred.sum()),
     }
 
 
-def build_training_dataset(store, lookback_days=60):
-    """Build pooled tabular dataset from PostgreSQL jps_records with MFD spike filtering."""
+def _fit_tidal_couplings(by_station, tide_service, max_ts=None):
+    """Auto-detect empirically tidal JPS gauges by fitting (alpha, lag_h) against Port Klang sea-level height."""
+    if tide_service is None or not tide_service.ready:
+        return {}
+    couplings = {}
+    for code, seq in by_station.items():
+        pts = [(it[0].timestamp(), it[1]) for it in seq if (max_ts is None or it[0].timestamp() < max_ts)]
+        if len(pts) < 40:
+            continue
+        ts_arr = np.asarray([p[0] for p in pts], dtype=float)
+        vs_arr = np.asarray([p[1] for p in pts], dtype=float)
+        if float(np.std(vs_arr)) < 0.08:
+            continue
+        best = (0.0, 0.0, 0.0)
+        for lag_h in TIDAL_LAG_CANDIDATES:
+            t_ref = np.asarray([tide_service.height_at(t - lag_h * 3600.0) for t in ts_arr], dtype=float)
+            if float(np.std(t_ref)) < 0.1:
+                continue
+            r = float(np.corrcoef(t_ref, vs_arr)[0, 1])
+            if r > best[0]:
+                cov = float(np.mean((t_ref - t_ref.mean()) * (vs_arr - vs_arr.mean())))
+                alpha = cov / float(np.var(t_ref))
+                best = (r, max(0.0, min(1.5, alpha)), lag_h)
+        if best[0] >= 0.45 and best[1] >= 0.12:
+            couplings[code] = {
+                'r': round(best[0], 3),
+                'alpha': round(best[1], 3),
+                'lag_h': best[2],
+            }
+    return couplings
+
+
+def _load_archive(store, lookback_days=21):
     now_utc = datetime.now(timezone.utc)
     since = now_utc - timedelta(days=lookback_days)
     with store.connect() as db:
         water_rows = db.execute('''
-            SELECT UPPER(station_code) AS code, district, observed_at, payload,
-                   ST_X(geom) AS lon, ST_Y(geom) AS lat
+            SELECT UPPER(station_code) AS code,
+                   MAX(payload->>'stationName') OVER (PARTITION BY UPPER(station_code)) AS sname,
+                   district, observed_at, payload
             FROM selangor_monitoring.jps_records
             WHERE feed IN ('water', 'territories-water')
               AND observed_at >= %s AND observed_at <= %s
@@ -256,6 +307,8 @@ def build_training_dataset(store, lookback_days=60):
             )
 
     by_station = defaultdict(list)
+    station_meta = {}
+    all_ts = []
     for r in water_rows:
         lvl = number((r['payload'] or {}).get('waterLevel'))
         if lvl is None:
@@ -264,14 +317,23 @@ def build_training_dataset(store, lookback_days=60):
         dist = station_district(r['district'])
         if not dist:
             continue
-        by_station[r['code']].append((r['observed_at'].astimezone(timezone.utc), lvl, th, dist))
+        ts_dt = r['observed_at'].astimezone(timezone.utc)
+        by_station[r['code']].append((ts_dt, lvl, th, dist))
+        station_meta[r['code']] = {'name': r['sname'] or r['code'], 'district': dist.title()}
+        all_ts.append(ts_dt.timestamp())
 
-    datasets = {h: {'X': [], 'y_delta': [], 'y_alert': [], 'ts': []} for h in HORIZONS}
+    return by_station, rain_by_dist_hr, station_meta, all_ts
+
+
+def _extract_datasets(by_station, rain_by_dist_hr, tide_service, tidal_couplings):
+    datasets = {
+        h: {'X': [], 'y_delta': [], 'y_resid': [], 'y_alert': [], 'ts': [], 'is_tidal': [], 'lvl': [], 'alert': [], 'fval': []}
+        for h in HORIZONS
+    }
 
     for code, seq in by_station.items():
         if len(seq) < 6:
             continue
-        # Remove isolated single-reading telemetry spikes (> 1.0 m jump returning immediately).
         cleaned = []
         for idx, item in enumerate(seq):
             if 0 < idx < len(seq) - 1:
@@ -281,6 +343,7 @@ def build_training_dataset(store, lookback_days=60):
             cleaned.append(item)
         times = [it[0].timestamp() for it in cleaned]
         vals = [it[1] for it in cleaned]
+        tc = tidal_couplings.get(code)
 
         for i in range(2, len(cleaned)):
             t_now, lvl, th, dist = cleaned[i]
@@ -296,12 +359,8 @@ def build_training_dataset(store, lookback_days=60):
             s_norm = max(-1.5, min(2.5, (lvl - base) / span_nd))
             dist_to_alert = max(-3.0, min(2.5, (lvl - alert) / span_na))
 
-            # Look back 1h and 3h.
             t_sec = times[i]
-            v_1h = None
-            dt_1h = None
-            v_3h = None
-            dt_3h = None
+            v_1h = dt_1h = v_3h = dt_3h = None
             for j in range(i - 1, -1, -1):
                 age_hr = (t_sec - times[j]) / 3600.0
                 if age_hr > 3.75:
@@ -322,15 +381,20 @@ def build_training_dataset(store, lookback_days=60):
                 prev_r = rain_by_dist_hr.get((dist, hr_key - timedelta(hours=back_h)))
                 if prev_r:
                     local_rain_3h += 0.6 * prev_r[0] + 0.4 * prev_r[1]
-            # Approximate API proxy from past 24h district rain when historical daily archive isn't stored.
             api_proxy = max_today
             for back_h in (6, 12, 18, 24):
                 prev_r = rain_by_dist_hr.get((dist, hr_key - timedelta(hours=back_h)))
                 if prev_r:
                     api_proxy += (0.85 ** (back_h / 24.0)) * prev_r[0]
-            coastal = 1.0 if is_coastal_gauge(dist, th, lvl) else 0.0
 
-            # Match future targets for each horizon H in (1, 3, 6) with MFD confirmation.
+            if tc and tide_service and tide_service.ready:
+                tide_sl = tc['alpha'] * tide_service.slope_1h(t_sec, lag_hours=tc['lag_h'])
+                non_tidal_s1 = max(-1.5, min(1.5, slope_1h - tide_sl))
+                is_tidal = 1.0
+            else:
+                non_tidal_s1 = slope_1h
+                is_tidal = 0.0
+
             for h in HORIZONS:
                 target_lo = t_sec + (h - 0.35) * 3600.0
                 target_hi = t_sec + (h + 0.35) * 3600.0
@@ -349,83 +413,189 @@ def build_training_dataset(store, lookback_days=60):
                 delta_m = future_val - lvl
                 if abs(delta_m) > 2.5:
                     continue
+
+                tide_delta_exp = (
+                    tc['alpha'] * tide_service.delta(t_sec, h, lag_hours=tc['lag_h'])
+                    if (tc and tide_service and tide_service.ready) else 0.0
+                )
+                tidal_dist = max(-3.0, min(2.5, (lvl + tide_delta_exp - alert) / span_na))
                 feat = [
-                    s_norm, dist_to_alert, slope_1h, slope_3h, accel,
-                    local_rain_1h, local_rain_3h, max_today, api_proxy, coastal,
+                    s_norm, dist_to_alert, tidal_dist,
+                    non_tidal_s1, slope_3h, accel,
+                    local_rain_1h, local_rain_3h, max_today, api_proxy,
+                    tide_delta_exp, is_tidal,
                 ]
                 datasets[h]['X'].append(feat)
                 datasets[h]['y_delta'].append(delta_m)
-                # MFD: require >= 2 readings at/above alert (or sustained alert at target).
+                datasets[h]['y_resid'].append(delta_m - tide_delta_exp)
                 datasets[h]['y_alert'].append(1 if (future_alert_hits >= 2 or (future_val >= alert and lvl >= alert)) else 0)
                 datasets[h]['ts'].append(t_sec)
+                datasets[h]['is_tidal'].append(int(is_tidal > 0.5))
+                datasets[h]['lvl'].append(lvl)
+                datasets[h]['alert'].append(alert)
+                datasets[h]['fval'].append(future_val)
 
     return datasets
 
 
-def train_and_save(store, output_path=MODEL_PATH):
-    datasets = build_training_dataset(store)
+def train_and_save(store, output_path=MODEL_PATH, tide_service=None):
+    tide_service = tide_service or TideService(auto_fetch=True)
+    by_station, rain_by_dist_hr, station_meta, all_ts = _load_archive(store, lookback_days=21)
+    if not all_ts:
+        raise RuntimeError('No water-level history available in PostGIS to train flood ML.')
+
+    split_ts = float(np.quantile(all_ts, 0.75))
+    # Strict zero-leakage tidal couplings fitted ONLY on training split (t < split_ts) for holdout scoring,
+    # and full couplings fitted on 100% of data for live deployment.
+    couplings_eval = _fit_tidal_couplings(by_station, tide_service, max_ts=split_ts)
+    couplings_full = _fit_tidal_couplings(by_station, tide_service, max_ts=None)
+
+    ds_eval = _extract_datasets(by_station, rain_by_dist_hr, tide_service, couplings_eval)
+    ds_full = _extract_datasets(by_station, rain_by_dist_hr, tide_service, couplings_full)
+
+    tidal_stations_out = {}
+    for code, params in couplings_full.items():
+        meta = station_meta.get(code) or {}
+        tidal_stations_out[code] = {
+            **params,
+            'name': meta.get('name', code),
+            'district': meta.get('district', ''),
+        }
+
+    top_tidal_preview = sorted(
+        [{'code': c, **v} for c, v in tidal_stations_out.items()],
+        key=lambda x: x['r'],
+        reverse=True,
+    )[:8]
+
     artifact = {
+        'model_version': 2,
         'trained_at_myt': datetime.now(MYT).isoformat(timespec='minutes'),
+        'tide_source': tide_service.source if tide_service.ready else 'Unavailable',
+        'holdout_split_utc': datetime.fromtimestamp(split_ts, timezone.utc).isoformat(timespec='minutes'),
         'features': list(FEATURE_NAMES),
+        'tidal_station_count': len(tidal_stations_out),
+        'top_tidal_stations': top_tidal_preview,
+        'tidal_stations': tidal_stations_out,
         'horizons': {},
     }
+
     for h in HORIZONS:
-        ds = datasets[h]
-        n = len(ds['X'])
-        if n < 200:
+        ev = ds_eval[h]
+        fl = ds_full[h]
+        n = len(fl['X'])
+        if n < 200 or len(ev['X']) < 200:
             artifact['horizons'][str(h)] = {'ready': False, 'samples': n}
             continue
-        X = np.asarray(ds['X'], dtype=float)
-        y_delta = np.asarray(ds['y_delta'], dtype=float)
-        y_alert = np.asarray(ds['y_alert'], dtype=int)
-        ts = np.asarray(ds['ts'], dtype=float)
 
-        # Strict chronological 75/25 holdout split.
-        order = np.argsort(ts)
-        X, y_delta, y_alert, ts = X[order], y_delta[order], y_alert[order], ts[order]
-        split = int(len(X) * 0.75)
-        X_tr, X_te = X[:split], X[split:]
-        yd_tr, yd_te = y_delta[:split], y_delta[split:]
-        ya_tr, ya_te = y_alert[:split], y_alert[split:]
+        X_ev = np.asarray(ev['X'], dtype=float)
+        yd_ev = np.asarray(ev['y_delta'], dtype=float)
+        yr_ev = np.asarray(ev['y_resid'], dtype=float)
+        ya_ev = np.asarray(ev['y_alert'], dtype=int)
+        ts_ev = np.asarray(ev['ts'], dtype=float)
+        it_ev = np.asarray(ev['is_tidal'], dtype=bool)
+        lvl_ev = np.asarray(ev['lvl'], dtype=float)
+        al_ev = np.asarray(ev['alert'], dtype=float)
+        fv_ev = np.asarray(ev['fval'], dtype=float)
 
-        # Select Ridge regularization alpha on an internal chronological validation split (no test leakage).
-        val_split = int(len(X_tr) * 0.8)
-        best_alpha, best_val_rmse = 200.0, float('inf')
-        for cand_alpha in (25.0, 100.0, 500.0, 2000.0, 8000.0):
-            cand = _fit_ridge(X_tr[:val_split], yd_tr[:val_split], alpha=cand_alpha)
-            val_rmse = _metrics_reg(yd_tr[val_split:], _predict_ridge(cand, X_tr[val_split:]))['rmse']
-            if val_rmse < best_val_rmse:
-                best_val_rmse, best_alpha = val_rmse, cand_alpha
+        tr_m = ts_ev < split_ts
+        te_m = ~tr_m
+        if tr_m.sum() < 100 or te_m.sum() < 50:
+            artifact['horizons'][str(h)] = {'ready': False, 'samples': n}
+            continue
 
-        ridge_eval = _fit_ridge(X_tr, yd_tr, alpha=best_alpha)
-        pred_delta_te = _predict_ridge(ridge_eval, X_te)
-        persistence_metrics = _metrics_reg(yd_te, np.zeros_like(yd_te))
-        ridge_metrics = _metrics_reg(yd_te, pred_delta_te)
+        X_fl = np.asarray(fl['X'], dtype=float)
+        yr_fl = np.asarray(fl['y_resid'], dtype=float)
+        ya_fl = np.asarray(fl['y_alert'], dtype=int)
+        it_fl = np.asarray(fl['is_tidal'], dtype=bool)
 
-        # Fit calibrated classification only if both classes exist in train & test.
+        # Fit pooled fallback + separate Tidal and Inland residual Ridge models.
+        ridge_pool_ev, ridge_pool_fl, alpha_pool = _select_and_fit_ridge(X_ev[tr_m], yr_ev[tr_m], X_fl, yr_fl)
+        ridge_tidal_ev = ridge_tidal_fl = None
+        ridge_inland_ev = ridge_inland_fl = None
+
+        if (tr_m & it_ev).sum() >= 120 and it_fl.sum() >= 150:
+            ridge_tidal_ev, ridge_tidal_fl, _ = _select_and_fit_ridge(
+                X_ev[tr_m & it_ev], yr_ev[tr_m & it_ev], X_fl[it_fl], yr_fl[it_fl]
+            )
+        if (tr_m & ~it_ev).sum() >= 120 and (~it_fl).sum() >= 150:
+            ridge_inland_ev, ridge_inland_fl, _ = _select_and_fit_ridge(
+                X_ev[tr_m & ~it_ev], yr_ev[tr_m & ~it_ev], X_fl[~it_fl], yr_fl[~it_fl]
+            )
+
+        # Out-of-sample holdout predictions (tidal delta + split residual Ridge).
+        X_te = X_ev[te_m]
+        yd_te = yd_ev[te_m]
+        ya_te = ya_ev[te_m]
+        it_te = it_ev[te_m]
+        tide_d_te = X_te[:, 10]
+        pred_resid = np.zeros(len(X_te), dtype=float)
+        if ridge_tidal_ev is not None and it_te.any():
+            pred_resid[it_te] = _predict_ridge(ridge_tidal_ev, X_te[it_te])
+        elif it_te.any():
+            pred_resid[it_te] = _predict_ridge(ridge_pool_ev, X_te[it_te])
+        if ridge_inland_ev is not None and (~it_te).any():
+            pred_resid[~it_te] = _predict_ridge(ridge_inland_ev, X_te[~it_te])
+        elif (~it_te).any():
+            pred_resid[~it_te] = _predict_ridge(ridge_pool_ev, X_te[~it_te])
+
+        pred_delta_te = np.clip(tide_d_te + pred_resid, -2.0, 2.0)
+
+        persist_all = _metrics_reg(yd_te, np.zeros_like(yd_te))
+        model_all = _metrics_reg(yd_te, pred_delta_te)
+        persist_tidal = _metrics_reg(yd_te[it_te], np.zeros(int(it_te.sum())))
+        model_tidal = _metrics_reg(yd_te[it_te], pred_delta_te[it_te])
+        persist_inland = _metrics_reg(yd_te[~it_te], np.zeros(int((~it_te).sum())))
+        model_inland = _metrics_reg(yd_te[~it_te], pred_delta_te[~it_te])
+
+        skill_pct = round((1.0 - model_all['rmse'] / persist_all['rmse']) * 100.0, 1) if persist_all['rmse'] else 0.0
+        skill_ok = model_all['rmse'] <= persist_all['rmse'] + 0.005
+
         cls_metrics = None
+        cls_crossing = None
         cls_full = None
-        if ya_tr.sum() >= 5 and (len(ya_tr) - ya_tr.sum()) >= 5:
-            cls_eval = _fit_balanced_logistic(X_tr, ya_tr, l2=15.0)
-            probs_te = _predict_logistic(cls_eval, X_te)
+        if ya_ev[tr_m].sum() >= 5 and (tr_m.sum() - ya_ev[tr_m].sum()) >= 5:
+            cls_ev = _fit_balanced_logistic(X_ev[tr_m], ya_ev[tr_m], l2=15.0)
+            probs_te = _predict_logistic(cls_ev, X_te)
             cls_metrics = _metrics_cls(ya_te, probs_te, threshold=0.5)
-            cls_full = _fit_balanced_logistic(X, y_alert, l2=15.0)
+            cls_full = _fit_balanced_logistic(X_fl, ya_fl, l2=15.0)
 
-        # Retrain final Ridge on 100% of data for deployment; mark skill_verified if RMSE <= persistence.
-        ridge_full = _fit_ridge(X, y_delta, alpha=best_alpha)
-        skill_ok = ridge_metrics['rmse'] <= persistence_metrics['rmse'] + 0.005
+            # Evaluate brand-new Alert crossings (stations currently Normal -> crossing Alert within H hours)
+            norm_m = lvl_ev[te_m] < al_ev[te_m]
+            if norm_m.any():
+                pred_cross = ((lvl_ev[te_m][norm_m] + pred_delta_te[norm_m]) >= al_ev[te_m][norm_m]) | (probs_te[norm_m] >= 0.65)
+                true_cross = fv_ev[te_m][norm_m] >= al_ev[te_m][norm_m]
+                tp = int((pred_cross & true_cross).sum())
+                fp = int((pred_cross & ~true_cross).sum())
+                fn = int((~pred_cross & true_cross).sum())
+                prec = tp / (tp + fp) if (tp + fp) else 0.0
+                rec = tp / (tp + fn) if (tp + fn) else 0.0
+                f1 = 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
+                cls_crossing = {
+                    'tp': tp, 'fp': fp, 'fn': fn,
+                    'precision': round(prec, 3), 'recall': round(rec, 3), 'f1': round(f1, 3),
+                }
+
         artifact['horizons'][str(h)] = {
             'ready': True,
             'samples': n,
-            'train_samples': int(len(X_tr)),
-            'test_samples': int(len(X_te)),
-            'positive_rate': round(float(y_alert.mean()), 4),
-            'selected_alpha': best_alpha,
+            'train_samples': int(tr_m.sum()),
+            'test_samples': int(te_m.sum()),
+            'tidal_test_samples': int(it_te.sum()),
+            'inland_test_samples': int((~it_te).sum()),
+            'positive_rate': round(float(ya_fl.mean()), 4),
+            'selected_alpha': alpha_pool,
             'skill_verified': bool(skill_ok),
-            'eval_ridge': ridge_metrics,
-            'eval_persistence': persistence_metrics,
+            'skill_vs_persistence_pct': skill_pct,
+            'eval_ridge': model_all,
+            'eval_persistence': persist_all,
+            'eval_tidal': {'model': model_tidal, 'persistence': persist_tidal},
+            'eval_inland': {'model': model_inland, 'persistence': persist_inland},
             'eval_classifier': cls_metrics,
-            'ridge': ridge_full,
+            'eval_new_crossings': cls_crossing,
+            'ridge': ridge_pool_fl,
+            'ridge_tidal': ridge_tidal_fl,
+            'ridge_inland': ridge_inland_fl,
             'classifier': cls_full,
         }
 
@@ -434,7 +604,7 @@ def train_and_save(store, output_path=MODEL_PATH):
 
 
 class PooledFloodML:
-    """Runtime inference wrapper for the saved pooled Ridge + Logistic models."""
+    """Runtime inference wrapper for the tide-aware split Ridge + Logistic models."""
 
     def __init__(self, path=MODEL_PATH):
         self.path = Path(path)
@@ -448,21 +618,73 @@ class PooledFloodML:
             except (OSError, ValueError):
                 self.artifact = None
 
+    def tidal_coupling(self, station_code_upper):
+        if not self.artifact:
+            return None
+        return (self.artifact.get('tidal_stations') or {}).get(str(station_code_upper or '').upper())
+
+    def scorecard(self):
+        """Return clean holdout verification metrics for dashboard UI & Ask Hermes."""
+        if not self.artifact:
+            return {'ready': False}
+        out_h = {}
+        for h in HORIZONS:
+            hd = (self.artifact.get('horizons') or {}).get(str(h)) or {}
+            if not hd.get('ready'):
+                continue
+            out_h[str(h)] = {
+                'samples': hd.get('samples'),
+                'test_samples': hd.get('test_samples'),
+                'skill_verified': hd.get('skill_verified'),
+                'skill_pct': hd.get('skill_vs_persistence_pct'),
+                'model_rmse_cm': round((hd.get('eval_ridge') or {}).get('rmse', 0) * 100.0, 1),
+                'model_mae_cm': round((hd.get('eval_ridge') or {}).get('mae', 0) * 100.0, 1),
+                'persist_rmse_cm': round((hd.get('eval_persistence') or {}).get('rmse', 0) * 100.0, 1),
+                'tidal_rmse_cm': round((((hd.get('eval_tidal') or {}).get('model') or {}).get('rmse') or 0) * 100.0, 1),
+                'tidal_persist_cm': round((((hd.get('eval_tidal') or {}).get('persistence') or {}).get('rmse') or 0) * 100.0, 1),
+                'inland_rmse_cm': round((((hd.get('eval_inland') or {}).get('model') or {}).get('rmse') or 0) * 100.0, 1),
+                'inland_persist_cm': round((((hd.get('eval_inland') or {}).get('persistence') or {}).get('rmse') or 0) * 100.0, 1),
+                'classifier': hd.get('eval_classifier'),
+                'new_crossings': hd.get('eval_new_crossings'),
+            }
+        return {
+            'ready': True,
+            'model_version': self.artifact.get('model_version', 1),
+            'trained_at_myt': self.artifact.get('trained_at_myt'),
+            'holdout_split_utc': self.artifact.get('holdout_split_utc'),
+            'tide_source': self.artifact.get('tide_source'),
+            'tidal_station_count': self.artifact.get('tidal_station_count', 0),
+            'top_tidal_stations': self.artifact.get('top_tidal_stations') or [],
+            'horizons': out_h,
+        }
+
     def predict(self, horizon, feature_dict):
         if not self.artifact:
             return None
         h_data = (self.artifact.get('horizons') or {}).get(str(horizon))
         if not h_data or not h_data.get('ready'):
             return None
-        vec = np.asarray([[float(feature_dict.get(k) or 0.0) for k in FEATURE_NAMES]], dtype=float)
+        feat_names = self.artifact.get('features') or list(FEATURE_NAMES)
+        vec = np.asarray([[float(feature_dict.get(k) or 0.0) for k in feat_names]], dtype=float)
+        is_tidal = float(feature_dict.get('is_tidal') or 0.0) > 0.5
+        tide_delta = float(feature_dict.get('tide_delta_expected') or 0.0)
+
         delta_m = None
-        if h_data.get('skill_verified') and h_data.get('ridge'):
-            val = float(_predict_ridge(h_data['ridge'], vec)[0])
-            delta_m = max(-1.0, min(1.5, round(val, 3)))
+        if h_data.get('skill_verified'):
+            model = (
+                h_data.get('ridge_tidal') if (is_tidal and h_data.get('ridge_tidal'))
+                else (h_data.get('ridge_inland') if (not is_tidal and h_data.get('ridge_inland')) else h_data.get('ridge'))
+            )
+            if model:
+                resid = float(_predict_ridge(model, vec)[0])
+                total = tide_delta + resid if self.artifact.get('model_version', 1) >= 2 else resid
+                delta_m = max(-1.8, min(1.8, round(total, 3)))
+
         prob = None
         cls_eval = h_data.get('eval_classifier') or {}
         if h_data.get('classifier') and (cls_eval.get('f1') or 0.0) >= 0.30:
             prob = round(float(_predict_logistic(h_data['classifier'], vec)[0]) * 100.0, 1)
+
         if delta_m is None and prob is None:
             return None
         return {
@@ -470,6 +692,7 @@ class PooledFloodML:
             'alert_prob_pct': prob,
             'samples': h_data.get('samples'),
             'rmse': (h_data.get('eval_ridge') or {}).get('rmse'),
+            'skill_pct': h_data.get('skill_vs_persistence_pct'),
             'f1': cls_eval.get('f1'),
             'precision': cls_eval.get('precision'),
             'trained_at': self.artifact.get('trained_at_myt'),
@@ -482,7 +705,20 @@ if __name__ == '__main__':
     import os
     conn = os.environ.get('JPS_PILOT_DATABASE_URL') or DEFAULT_CONNECTION
     result = train_and_save(MonitoringStore(conn))
-    print(f"Saved pooled flood ML model ({result['trained_at_myt']}) -> {MODEL_PATH}")
+    print(f"Saved tide-aware flood ML v{result['model_version']} ({result['trained_at_myt']}) -> {MODEL_PATH}")
+    print(f"Auto-coupled {result['tidal_station_count']} tidal gauges against {result['tide_source']}")
     for h, info in result['horizons'].items():
-        print(f"  +{h}h: n={info.get('samples')} skill={info.get('skill_verified')} "
-              f"ridge={info.get('eval_ridge')} persist={info.get('eval_persistence')} cls={info.get('eval_classifier')}")
+        if not info.get('ready'):
+            print(f"  +{h}h: NOT READY (n={info.get('samples')})")
+            continue
+        er = info['eval_ridge']
+        ep = info['eval_persistence']
+        et = info['eval_tidal']
+        ei = info['eval_inland']
+        print(
+            f"  +{h}h: n={info['samples']} (test={info['test_samples']}) skill={info['skill_vs_persistence_pct']:+.1f}% "
+            f"| ALL {er['rmse']*100:.1f}cm vs {ep['rmse']*100:.1f}cm "
+            f"| TIDAL {et['model']['rmse']*100:.1f}cm vs {et['persistence']['rmse']*100:.1f}cm "
+            f"| INLAND {ei['model']['rmse']*100:.1f}cm vs {ei['persistence']['rmse']*100:.1f}cm "
+            f"| new_cross={info.get('eval_new_crossings')}"
+        )

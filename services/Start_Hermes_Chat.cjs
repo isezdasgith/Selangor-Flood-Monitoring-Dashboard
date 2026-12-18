@@ -14,7 +14,7 @@ const toolNames = [
   'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
-  'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h',
+  'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h', 'road_flood_impact',
 ];
 
 async function records(endpoint, filters) {
@@ -135,7 +135,7 @@ async function serveTools() {
     }),
   }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
   server.registerTool('flood_risk_forecast', {
-    description: 'Compute the dashboard’s experimental short-term (Now, +1h, +3h, or +6h) hybrid flood risk nowcast across all Selangor, Kuala Lumpur, and Putrajaya districts (or one district) purely from live JPS telemetry (water-level rise rates, MFD confirmation, local IDW nearest-3 rain gauges, 3-hour catchment rainfall, 7-day API soil wetness, coastal/tidal flags, and pooled ML Alert probability). Returns district risk tiers (Low, Elevated, High, Critical), rising gauges with estimated time to threshold, and a map_action token for a Visualize on map button. Always label results clearly as an experimental nowcast estimate separate from official JPS/METMalaysia warnings.',
+    description: 'Compute the dashboard’s tide-aware experimental short-term (Now, +1h, +3h, or +6h) hybrid flood risk nowcast across Selangor, Kuala Lumpur, and Putrajaya purely from live JPS telemetry (water-level rise rates, MFD confirmation, IDW local rain, 7-day API, Port Klang astronomical tide coupling for 23 coastal gauges, incoming Storm Watch rain, upstream-to-downstream basin waves, and v2 split ML models). Also returns live port_klang_tide status and chronological holdout model_verification metrics (RMSE, skill %, alert precision/recall). Always label results clearly as an experimental nowcast separate from official JPS/METMalaysia warnings.',
     inputSchema: z.object({
       horizon: z.number().int().refine((v) => [0, 1, 3, 6].includes(v), { message: 'Choose horizon 0, 1, 3, or 6 hours.' }).default(3),
       district: district.optional(),
@@ -147,6 +147,13 @@ async function serveTools() {
       district: district.optional(),
     }),
   }, (filters) => records('/api/storm-watch', filters));
+  server.registerTool('road_flood_impact', {
+    description: 'Check which Selangor highways, primary/secondary roads, hospitals, Bomba fire stations, and PPS relief schools/halls intersect active Live Rain Runoff or 1-6h Flood Forecast terrain zones using cached OpenStreetMap data. Reports exposed road km and exposure tier (Low, Moderate, High) without claiming official road closures.',
+    inputSchema: z.object({
+      mode: z.enum(['live', 'forecast']).default('live'),
+      horizon: z.number().int().refine((v) => [0, 1, 3, 6].includes(v), { message: 'Choose horizon 0, 1, 3, or 6 hours.' }).default(3),
+    }),
+  }, (filters) => records('/api/road-impact', filters));
   server.registerTool('pothole_reports', {
     description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
     inputSchema: z.object({

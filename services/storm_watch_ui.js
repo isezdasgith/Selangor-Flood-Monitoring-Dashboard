@@ -286,8 +286,8 @@
     }
     #selangor-storm-watch-bar {
       position: fixed;
-      left: max(18.5rem, 35%);
-      bottom: max(2.25rem, env(safe-area-inset-bottom));
+      left: 50%;
+      bottom: max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem));
       transform: translateX(-50%);
       z-index: 43;
       display: flex;
@@ -654,60 +654,93 @@
     } catch {}
   }
 
+  let frameRetryTimer = null;
+
+  function isStyleReady(map) {
+    if (!map) return false;
+    if (map.isStyleLoaded?.()) return true;
+    try {
+      const st = map.getStyle?.();
+      return Boolean(st && Array.isArray(st.layers) && st.layers.length > 0);
+    } catch {
+      return false;
+    }
+  }
+
   function drawDemPreview(fc) {
     const map = getMap();
-    if (!map || !map.isStyleLoaded?.() || !fc) return;
+    if (!map || !fc) return;
     lastDemGeoJson = fc;
-    if (!map.getSource(SW_DEM_SRC_ID)) {
-      map.addSource(SW_DEM_SRC_ID, { type: 'geojson', data: fc });
-    } else {
-      map.getSource(SW_DEM_SRC_ID).setData(fc);
-    }
-    const beforeId = findInsertBefore(map);
-    if (!map.getLayer(SW_DEM_FILL_ID)) {
-      map.addLayer({
-        id: SW_DEM_FILL_ID,
-        type: 'fill',
-        source: SW_DEM_SRC_ID,
-        filter: ['==', ['get', 'kind'], 'flood'],
-        paint: {
-          'fill-color': ['coalesce', ['get', 'fill'], '#f97316'],
-          'fill-opacity': ['coalesce', ['get', 'fill_opacity'], 0.3],
-        },
-      }, beforeId);
-    }
-    if (!map.getLayer(SW_DEM_FLOW_ID)) {
-      map.addLayer({
-        id: SW_DEM_FLOW_ID,
-        type: 'line',
-        source: SW_DEM_SRC_ID,
-        filter: ['==', ['get', 'kind'], 'flow'],
-        paint: { 'line-color': '#38bdf8', 'line-width': 2.2, 'line-dasharray': [2, 2], 'line-opacity': 0.9 },
-      });
-    }
-    if (!map.getLayer(SW_DEM_PIN_ID)) {
-      map.addLayer({
-        id: SW_DEM_PIN_ID,
-        type: 'circle',
-        source: SW_DEM_SRC_ID,
-        filter: ['==', ['get', 'kind'], 'center'],
-        paint: {
-          'circle-radius': 8,
-          'circle-color': ['coalesce', ['get', 'color'], '#f97316'],
-          'circle-stroke-color': '#ffffff',
-          'circle-stroke-width': 2.2,
-        },
-      });
-    }
+    if (!isStyleReady(map)) return;
+    try {
+      if (!map.getSource(SW_DEM_SRC_ID)) {
+        map.addSource(SW_DEM_SRC_ID, { type: 'geojson', data: fc });
+      } else {
+        map.getSource(SW_DEM_SRC_ID).setData(fc);
+      }
+      const beforeId = findInsertBefore(map);
+      if (!map.getLayer(SW_DEM_FILL_ID)) {
+        map.addLayer({
+          id: SW_DEM_FILL_ID,
+          type: 'fill',
+          source: SW_DEM_SRC_ID,
+          filter: ['==', ['get', 'kind'], 'flood'],
+          paint: {
+            'fill-color': ['coalesce', ['get', 'fill'], '#f97316'],
+            'fill-opacity': ['coalesce', ['get', 'fill_opacity'], 0.3],
+          },
+        }, beforeId);
+      }
+      if (!map.getLayer(SW_DEM_FLOW_ID)) {
+        map.addLayer({
+          id: SW_DEM_FLOW_ID,
+          type: 'line',
+          source: SW_DEM_SRC_ID,
+          filter: ['==', ['get', 'kind'], 'flow'],
+          paint: { 'line-color': '#38bdf8', 'line-width': 2.2, 'line-dasharray': [2, 2], 'line-opacity': 0.9 },
+        });
+      }
+      if (!map.getLayer(SW_DEM_PIN_ID)) {
+        map.addLayer({
+          id: SW_DEM_PIN_ID,
+          type: 'circle',
+          source: SW_DEM_SRC_ID,
+          filter: ['==', ['get', 'kind'], 'center'],
+          paint: {
+            'circle-radius': 8,
+            'circle-color': ['coalesce', ['get', 'color'], '#f97316'],
+            'circle-stroke-color': '#ffffff',
+            'circle-stroke-width': 2.2,
+          },
+        });
+      }
+    } catch {}
   }
 
   function drawStormFrame(fc) {
     const map = getMap();
-    if (!map || !map.isStyleLoaded?.() || !fc) return;
-    if (!map.getSource(SW_SOURCE_ID)) {
-      map.addSource(SW_SOURCE_ID, { type: 'geojson', data: fc });
-    } else {
-      map.getSource(SW_SOURCE_ID).setData(fc);
+    if (!map || !fc) return;
+    if (!isStyleReady(map)) {
+      clearTimeout(frameRetryTimer);
+      frameRetryTimer = setTimeout(() => {
+        const cur = payloadByScenario[scenario];
+        if (enabled && cur?.frames?.[stepIdx]) drawStormFrame(cur.frames[stepIdx]);
+      }, 200);
+      return;
+    }
+    try {
+      if (map.getSource?.(SW_SOURCE_ID)) {
+        map.getSource(SW_SOURCE_ID).setData(fc);
+      } else {
+        map.addSource(SW_SOURCE_ID, { type: 'geojson', data: fc });
+      }
+    } catch {
+      clearTimeout(frameRetryTimer);
+      frameRetryTimer = setTimeout(() => {
+        const cur = payloadByScenario[scenario];
+        if (enabled && cur?.frames?.[stepIdx]) drawStormFrame(cur.frames[stepIdx]);
+      }, 250);
+      return;
     }
     const beforeId = findStormInsertBefore(map);
     if (!map.getLayer(SW_FILL_LAYER_ID)) {
@@ -834,27 +867,12 @@
   function positionBars() {
     const forecastBar = document.getElementById('selangor-flood-outlook-bar');
     const fbVisible = Boolean(forecastBar && !forecastBar.hidden);
-    const rainDock = document.getElementById('selangor-rain-tools-dock');
-    const rainDockRect = rainDock?.getBoundingClientRect();
-    const hermesAside = document.querySelector('#selangor-hermes aside');
-    const chatOpen = Boolean(hermesAside && !hermesAside.hidden);
-    const stormBtnRect = toggleBtn.getBoundingClientRect();
-    const barW = bar.getBoundingClientRect().width || 380;
-    const barCenterX = Math.max(18.5 * 16, window.innerWidth * 0.35);
-    const barLeft = barCenterX - barW * 0.5;
-    const barRight = barCenterX + barW * 0.5;
-    // Lift the playback bar cleanly above the front-page docks so no button is ever obscured.
-    const wouldOverlapRightDock = stormBtnRect.width > 0 && (barRight + 10 > stormBtnRect.left);
-    const wouldOverlapLeftDock = Boolean(rainDockRect && rainDockRect.width > 0 && (barLeft - 10 < rainDockRect.right));
     if (fbVisible) {
-      bar.style.bottom = 'max(8.1rem, calc(env(safe-area-inset-bottom) + 8.1rem))';
-      if (!customCardPos) card.style.bottom = 'max(11.1rem, calc(env(safe-area-inset-bottom) + 11.1rem))';
-    } else if (chatOpen || wouldOverlapRightDock || wouldOverlapLeftDock) {
-      bar.style.bottom = 'max(5.1rem, calc(env(safe-area-inset-bottom) + 5.1rem))';
-      if (!customCardPos) card.style.bottom = 'max(8.2rem, calc(env(safe-area-inset-bottom) + 8.2rem))';
+      bar.style.bottom = 'max(8.2rem, calc(env(safe-area-inset-bottom) + 8.2rem))';
+      if (!customCardPos) card.style.bottom = 'max(11.2rem, calc(env(safe-area-inset-bottom) + 11.2rem))';
     } else {
-      bar.style.bottom = 'max(2.25rem, env(safe-area-inset-bottom))';
-      if (!customCardPos) card.style.bottom = 'max(5.3rem, calc(env(safe-area-inset-bottom) + 5.3rem))';
+      bar.style.bottom = 'max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem))';
+      if (!customCardPos) card.style.bottom = 'max(8.3rem, calc(env(safe-area-inset-bottom) + 8.3rem))';
     }
     if (customCardPos && !card.hidden) {
       applyCardPos(customCardPos);

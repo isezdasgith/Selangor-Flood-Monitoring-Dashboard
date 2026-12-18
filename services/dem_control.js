@@ -206,6 +206,7 @@
       'selangor-live-runoff-fill',
       'selangor-storm-watch-dem-fill',
       'selangor-rain-sim-fill',
+      'selangor-road-impact-glow',
       'layer-selangor-flood-forecast-districts',
       'layer-selangor-jps-rivers',
       'layer-selangor-district-boundaries',
@@ -373,40 +374,15 @@
     }
   });
 
-  // Dynamically align [3D Elevation DEM] [Report Pothole] [Ask Hermes] in one tidy bottom-right row.
+  // Keep elevation legend neatly above Ask Hermes (or to the left of open Ask Hermes chat).
+  // Button alignment itself is handled by the unified centered #selangor-main-dock.
   function layoutBottomDock() {
-    const gap = 8;
     const edgeRight = 14;
     const hermes = document.getElementById('selangor-hermes');
-    const hermesOpen = hermes?.querySelector('[data-hermes-open]');
     const hermesAside = hermes?.querySelector('aside');
-    const pothole = document.getElementById('selangor-pothole-ui');
     const chatOpen = Boolean(hermesAside && !hermesAside.hidden);
-
-    if (hermes) {
-      hermes.style.right = `${edgeRight}px`;
-    }
-    const hermesW = chatOpen
-      ? (hermesAside?.getBoundingClientRect().width || 320)
-      : (hermesOpen?.getBoundingClientRect().width || 98);
-
-    const potholeRight = Math.round(edgeRight + hermesW + gap);
-    if (pothole) {
-      pothole.style.right = `${potholeRight}px`;
-      pothole.style.left = 'auto';
-    }
-    const potholeW = pothole?.getBoundingClientRect().width || 112;
-    const demRight = Math.round(potholeRight + potholeW + gap);
-    root.style.right = `${demRight}px`;
-
-    const stormUi = document.getElementById('selangor-storm-watch-ui');
-    if (stormUi) {
-      const demW = root.getBoundingClientRect().width || 124;
-      stormUi.style.right = `${Math.round(demRight + demW + gap)}px`;
-    }
-
-    // Keep elevation legend neatly above the dock buttons (or to the left of open Ask Hermes chat).
-    legend.style.right = chatOpen ? `${potholeRight}px` : `${edgeRight}px`;
+    const chatW = hermesAside?.getBoundingClientRect().width || 320;
+    legend.style.right = chatOpen ? `${Math.round(edgeRight + chatW + 10)}px` : `${edgeRight}px`;
   }
 
   window.addEventListener('resize', layoutBottomDock);

@@ -14,8 +14,8 @@
   style.textContent = `
     #selangor-flood-outlook-bar {
       position: fixed;
-      left: max(13rem, 36%);
-      bottom: max(5.1rem, calc(env(safe-area-inset-bottom) + 5.1rem));
+      left: 50%;
+      bottom: max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem));
       transform: translateX(-50%);
       z-index: 42;
       display: flex;
@@ -35,7 +35,60 @@
     }
     #selangor-flood-outlook-bar[hidden],
     #selangor-rain-sim-card[hidden],
-    #selangor-rain-pick-toast[hidden] { display: none !important; }
+    #selangor-rain-pick-toast[hidden],
+    #selangor-accuracy-card[hidden] { display: none !important; }
+    #selangor-flood-outlook-bar button.outlook-acc-btn {
+      margin-left: 4px;
+      border-color: #2c6e68;
+      background: #102a2a;
+      color: #5eead4;
+      font-size: 11px;
+      padding: 4px 8px;
+    }
+    #selangor-flood-outlook-bar button.outlook-acc-btn:hover {
+      background: #163b3b;
+      border-color: #2dd4bf;
+    }
+    #selangor-flood-outlook-bar button.outlook-acc-btn[aria-pressed="true"] {
+      background: #0f766e;
+      border-color: #5eead4;
+      color: #ffffff;
+    }
+    #selangor-accuracy-card {
+      position: fixed;
+      left: 50%;
+      bottom: max(8.3rem, calc(env(safe-area-inset-bottom) + 8.3rem));
+      transform: translateX(-50%);
+      z-index: 46;
+      width: min(28rem, calc(100vw - 24px));
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(45, 212, 191, 0.45);
+      background: rgba(13, 21, 33, 0.96);
+      backdrop-filter: blur(10px);
+      color: #e6eff8;
+      font: 11px/1.4 system-ui, -apple-system, sans-serif;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .acc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .acc-head strong { font-size: 12px; color: #f8fafc; }
+    .acc-head button { border: 1px solid #3c536a; background: #1c2b3c; color: #cbd5e1; border-radius: 5px; padding: 2px 7px; font-size: 10.5px; cursor: pointer; }
+    .acc-tide-box {
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: rgba(15, 118, 110, 0.16);
+      border: 1px solid rgba(45, 212, 191, 0.35);
+      font-size: 10.8px;
+      color: #ccfbf1;
+    }
+    .acc-tbl { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+    .acc-tbl th { text-align: left; color: #94a3b8; font-weight: 600; padding: 3px 4px; border-bottom: 1px solid #263547; }
+    .acc-tbl td { padding: 4px 4px; border-bottom: 1px solid rgba(51, 65, 85, 0.45); color: #e2e8f0; }
+    .acc-good { color: #34d399; font-weight: 700; }
+    .acc-note { font-size: 9.8px; color: #94a3b8; line-height: 1.35; }
     #selangor-flood-outlook-bar .outlook-label {
       color: #c2d4e6;
       font-weight: 600;
@@ -87,8 +140,8 @@
     }
     #selangor-rain-sim-card {
       position: fixed;
-      left: max(13rem, 36%);
-      bottom: max(5.2rem, calc(env(safe-area-inset-bottom) + 5.2rem));
+      left: 50%;
+      bottom: max(5.3rem, calc(env(safe-area-inset-bottom) + 5.3rem));
       transform: translateX(-50%);
       z-index: 44;
       width: min(26.5rem, calc(100vw - 24px));
@@ -318,14 +371,30 @@
     } catch {}
   }
 
+  function isStyleReady(map) {
+    if (!map) return false;
+    if (map.isStyleLoaded?.()) return true;
+    try {
+      const st = map.getStyle?.();
+      return Boolean(st && Array.isArray(st.layers) && st.layers.length > 0);
+    } catch {
+      return false;
+    }
+  }
+
   function drawSimOverlay(fc) {
     const map = getMap();
-    if (!map || !map.isStyleLoaded?.() || !fc) return;
+    if (!map || !fc) return;
     lastSimGeoJson = fc;
-    if (!map.getSource(SIM_SOURCE_ID)) {
-      map.addSource(SIM_SOURCE_ID, { type: 'geojson', data: fc });
-    } else {
-      map.getSource(SIM_SOURCE_ID).setData(fc);
+    if (!isStyleReady(map)) return;
+    try {
+      if (!map.getSource(SIM_SOURCE_ID)) {
+        map.addSource(SIM_SOURCE_ID, { type: 'geojson', data: fc });
+      } else {
+        map.getSource(SIM_SOURCE_ID).setData(fc);
+      }
+    } catch {
+      return;
     }
     const beforeId = findSimInsertBefore(map);
     if (!map.getLayer(SIM_FILL_LAYER_ID)) {
@@ -405,6 +474,29 @@
     }));
   }
 
+  let lastCountHorizon = null;
+  let lastCountValue = null;
+
+  async function refreshZoneCount(h) {
+    try {
+      const res = await fetch(`/map/flood-forecast-stations.geojson?horizon=${encodeURIComponent(h)}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const gj = await res.json();
+      const cnt = Array.isArray(gj?.features) ? gj.features.length : 0;
+      lastCountHorizon = Number(h);
+      lastCountValue = cnt;
+      if (Number(h) === activeHorizon && note && placedSpots.length === 0) {
+        if (cnt === 0) {
+          note.textContent = '· All clear (0 active zones)';
+          note.style.color = '#34d399';
+        } else {
+          note.textContent = `· ${cnt} active zone${cnt === 1 ? '' : 's'}`;
+          note.style.color = '#fbbf24';
+        }
+      }
+    } catch {}
+  }
+
   function renderActive(horizon, demo = activeDemo) {
     activeHorizon = Number(horizon);
     activeDemo = Boolean(demo);
@@ -412,8 +504,19 @@
       btn.setAttribute('aria-pressed', String(val === activeHorizon));
     }
     if (note) {
-      if (placedSpots.length > 0) note.textContent = `· ${placedSpots.length} rain spot${placedSpots.length > 1 ? 's' : ''}`;
-      else note.textContent = '· Experimental estimate';
+      if (placedSpots.length > 0) {
+        note.textContent = `· ${placedSpots.length} rain spot${placedSpots.length > 1 ? 's' : ''}`;
+        note.style.color = '#fde68a';
+      } else if (lastCountHorizon === activeHorizon && lastCountValue !== null) {
+        note.textContent = lastCountValue === 0
+          ? '· All clear (0 active zones)'
+          : `· ${lastCountValue} active zone${lastCountValue === 1 ? '' : 's'}`;
+        note.style.color = lastCountValue === 0 ? '#34d399' : '#fbbf24';
+      } else {
+        note.textContent = '· Tide-aware ML v2';
+        note.style.color = '#93abc2';
+        void refreshZoneCount(activeHorizon);
+      }
     }
     notifySimState();
   }
@@ -421,15 +524,19 @@
   async function applyForecast(h, demo) {
     const bridge = window.__selangorDashboardViz;
     if (!bridge?.setFloodForecast) return;
+    lastCountHorizon = null;
     renderActive(h, demo);
     for (const b of buttons.values()) b.disabled = true;
     note.textContent = '· Updating…';
+    note.style.color = '#93abc2';
     try {
       await bridge.setFloodForecast(true, h, demo);
       if (placedSpots.length > 0) void runMultiSimulation();
       renderActive(h, demo);
+      void refreshZoneCount(h);
     } catch {
       note.textContent = '· Refresh failed';
+      note.style.color = '#fca5a5';
     } finally {
       for (const b of buttons.values()) b.disabled = false;
     }
@@ -445,10 +552,31 @@
     bar.append(btn);
   }
 
+  const accBtn = document.createElement('button');
+  accBtn.type = 'button';
+  accBtn.className = 'outlook-acc-btn';
+  accBtn.setAttribute('aria-pressed', 'false');
+  accBtn.textContent = 'Accuracy & Tide';
+  accBtn.title = 'View Port Klang live tide status and verified chronological holdout forecast accuracy';
+  bar.append(accBtn);
+
   const note = document.createElement('span');
   note.className = 'outlook-note';
-  note.textContent = '· Experimental estimate';
+  note.textContent = '· Tide-aware ML v2';
   bar.append(note);
+
+  const accCard = document.createElement('div');
+  accCard.id = 'selangor-accuracy-card';
+  accCard.hidden = true;
+  accCard.innerHTML = `
+    <div class="acc-head">
+      <strong>Forecast Verification &amp; Port Klang Tide</strong>
+      <button type="button" data-acc-close>Close</button>
+    </div>
+    <div class="acc-tide-box" data-acc-tide>Loading live Port Klang tide…</div>
+    <div data-acc-body style="color:#94a3b8;font-size:10.5px;">Loading holdout verification metrics…</div>
+    <div class="acc-note">Evaluated on a strict 25% chronological holdout of live Selangor PostGIS JPS readings (no test leakage). Coastal gauges are auto-coupled to Port Klang sea level to suppress dry high-tide false alarms.</div>
+  `;
 
   const simCard = document.createElement('div');
   simCard.id = 'selangor-rain-sim-card';
@@ -493,7 +621,62 @@
   pickToast.hidden = true;
   pickToast.textContent = 'Click anywhere on the map to add a rain spot (click Done or press Esc to stop)';
 
-  (document.body || document.documentElement).append(bar, simCard, pickToast);
+  (document.body || document.documentElement).append(bar, simCard, accCard, pickToast);
+
+  const accTideEl = accCard.querySelector('[data-acc-tide]');
+  const accBodyEl = accCard.querySelector('[data-acc-body]');
+  const accCloseBtn = accCard.querySelector('[data-acc-close]');
+  let accOpen = false;
+
+  async function refreshAccuracyCard() {
+    try {
+      const res = await fetch('/full/api/forecast-accuracy', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const td = data?.tide || {};
+      const md = data?.model || {};
+      if (td.ready) {
+        const king = td.is_king_tide ? ' · <strong style="color:#fbbf24;">King Tide Watch</strong>' : '';
+        const nh = td.next_high ? `Next High: <strong>${td.next_high.time_myt}</strong> (${td.next_high.height_m >= 0 ? '+' : ''}${td.next_high.height_m.toFixed(2)} m)` : '';
+        const nl = td.next_low ? `Next Low: ${td.next_low.time_myt} (${td.next_low.height_m >= 0 ? '+' : ''}${td.next_low.height_m.toFixed(2)} m)` : '';
+        accTideEl.innerHTML =
+          `<strong>Port Klang Tide:</strong> ${td.state} (${td.height_m >= 0 ? '+' : ''}${td.height_m.toFixed(2)} m MSL, ${td.rate_m_hr >= 0 ? '+' : ''}${td.rate_m_hr.toFixed(2)} m/h)${king}<br>` +
+          `<span style="color:#99f6e4;">${nh}${nh && nl ? ' · ' : ''}${nl} · ${md.tidal_station_count || 0} Selangor gauges tide-coupled</span>`;
+      } else {
+        accTideEl.textContent = 'Port Klang live tide feed unavailable — using cached harmonic fallback.';
+      }
+      const hs = md.horizons || {};
+      const rows = ['1', '3', '6'].filter((k) => hs[k]).map((k) => {
+        const h = hs[k];
+        const nc = h.new_crossings || {};
+        const precStr = nc.precision != null ? `${Math.round(nc.precision * 100)}% / ${Math.round(nc.recall * 100)}%` : '—';
+        return (
+          `<tr>` +
+          `<td><strong>+${k}h</strong></td>` +
+          `<td><strong>${h.model_rmse_cm} cm</strong> <span style="color:#94a3b8;">(vs ${h.persist_rmse_cm})</span></td>` +
+          `<td class="acc-good">+${h.skill_pct}%</td>` +
+          `<td>${h.tidal_rmse_cm} / ${h.inland_rmse_cm} cm</td>` +
+          `<td>${precStr}</td>` +
+          `</tr>`
+        );
+      }).join('');
+      accBodyEl.innerHTML = rows
+        ? `<table class="acc-tbl"><thead><tr><th>Lead</th><th>RMSE (All)</th><th>Skill</th><th>Tidal / Inland</th><th>Alert P / R</th></tr></thead><tbody>${rows}</tbody></table>` +
+          `<div style="margin-top:4px;font-size:9.8px;color:#94a3b8;">Trained: ${md.trained_at_myt || '—'} · Test samples: ${hs['1']?.test_samples?.toLocaleString() || '—'} (+1h)</div>`
+        : '<div style="color:#fca5a5;">Model verification metrics unavailable.</div>';
+    } catch {
+      accBodyEl.textContent = 'Could not load forecast verification metrics.';
+    }
+  }
+
+  function setAccOpen(next) {
+    accOpen = Boolean(next);
+    accBtn.setAttribute('aria-pressed', String(accOpen));
+    accCard.hidden = !accOpen;
+    if (accOpen) void refreshAccuracyCard();
+  }
+  accBtn.addEventListener('click', () => setAccOpen(!accOpen));
+  accCloseBtn.addEventListener('click', () => setAccOpen(false));
 
   const pickBtn = simCard.querySelector('[data-rsim-pick]');
   const clearBtn = simCard.querySelector('[data-rsim-clear]');
@@ -596,6 +779,9 @@
           `${extras.length ? extras.join(' · ') : `Ground: ${s.effective_api_text}`}`;
       }
       renderActive(activeHorizon, activeDemo);
+      window.dispatchEvent(new CustomEvent('selangor:rain-sim-updated', {
+        detail: { spots: placedSpots.map((sp) => ({ ...sp })), wetness: wetnessSel.value, horizon: activeHorizon },
+      }));
     } catch {
       statusBox.textContent = 'Simulation failed — please check local server connection.';
     }
@@ -664,7 +850,14 @@
   window.__selangorRainSim = {
     toggle: () => setSimOpen(!simOpen),
     setOpen: setSimOpen,
-    getState: () => ({ open: simOpen, activeDemo, spotCount: placedSpots.length }),
+    getState: () => ({
+      open: simOpen,
+      activeDemo,
+      spotCount: placedSpots.length,
+      spots: placedSpots.map((sp) => ({ ...sp })),
+      wetness: wetnessSel.value,
+      horizon: activeHorizon,
+    }),
   };
 
   closeBtn.addEventListener('click', () => setSimOpen(false));
@@ -711,6 +904,9 @@
     statusBox.innerHTML = 'Cleared. Click <strong>+ Add rain spot</strong> to drop rainfall points anywhere in Selangor.';
     if (activeDemo) void applyForecast(activeHorizon, false);
     else renderActive(activeHorizon, false);
+    window.dispatchEvent(new CustomEvent('selangor:rain-sim-updated', {
+      detail: { spots: [], wetness: wetnessSel.value, horizon: activeHorizon },
+    }));
   });
 
   slider.addEventListener('input', scheduleSimUpdate);
@@ -725,6 +921,7 @@
   function syncState(detail) {
     if (detail && typeof detail.visible === 'boolean') {
       bar.hidden = !detail.visible;
+      if (!detail.visible && accOpen) setAccOpen(false);
       positionSimCard();
       if (Number.isFinite(detail.horizon)) {
         renderActive(detail.horizon, typeof detail.demo === 'boolean' ? detail.demo : activeDemo);
