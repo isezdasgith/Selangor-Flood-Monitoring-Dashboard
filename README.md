@@ -1,4 +1,5 @@
 <img width="1370" height="914" alt="image" src="https://github.com/user-attachments/assets/47deef48-0350-495d-ad3d-398f59f627cd" />
+<img width="1919" height="920" alt="image" src="https://github.com/user-attachments/assets/1d60bfca-9f75-4857-a8f5-e7b6f91c5bfb" />
 
 # Selangor Flood Monitoring Dashboard (GeoLibre + PostGIS + Ask Hermes)
 
