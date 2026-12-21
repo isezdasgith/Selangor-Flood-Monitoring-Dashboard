@@ -1,6 +1,6 @@
 # Selangor Flood Monitoring Dashboard — Complete Technical & Project Handoff
 
-**Last updated:** 18 December 2026 (Malaysia Time, UTC+8)  
+**Last updated:** 21 December 2026 (Malaysia Time, UTC+8)  
 **GitHub repository:** `https://github.com/isezdasgith/Selangor-Flood-Monitoring-Dashboard` (branch `main`)  
 **Workspace root:** `D:\Downloads\GeoLibre`  
 **Active project directory:** `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`
@@ -13,7 +13,7 @@
 
 The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, forecasting, and AI assistant platform built on **GeoLibre (MapLibre GL)**, **Python (`http.server` + `psycopg` + `numpy`)**, **PostgreSQL/PostGIS**, and **Ask Hermes (Node.js MCP gateway)**.
 
-### Complete Feature Inventory (as of 18 Dec 2026)
+### Complete Feature Inventory (as of 21 Dec 2026)
 
 1. **Live JPS Selangor Telemetry & PostGIS Archival**
    - Polls official JPS feeds every ~5 minutes (`water`, `rain`, `alerts`, `sirens`, `sirenStations`, `territories`) and deduplicates history in PostgreSQL/PostGIS (`selangor_monitoring.jps_records` & `feed_state`).
@@ -24,6 +24,7 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
    - **Online Flood News (`Flood_News_Collector.py`):** Polls news feeds every 15 minutes, geolocates Selangor/KL/Putrajaya places, applies 2-stage AI relevance filtering, and displays pins (7d) + area outlines (72h).
    - **Social Media News — X (`X_Flood_Collector.py`):** Automatic hourly multilingual (EN / BM / ZH) X flood collector across 8 region query groups with a persisted 100-post/day MYT budget cap (4 waves of 25 at `00:00`, `06:00`, `12:00`, `18:00` MYT) stored in PostgreSQL `feed_state` (`x_flood_state`).
    - **Pothole & Road Hazard Monitoring (`Pothole_Collector.py`, `pothole_panel.js`):** Collects X pothole reports + accepts direct community photo uploads via **`Report Pothole`** (`POST /full/potholes/report`) verified by **Gemini Vision** (`ai_confidence`, `ai_reason`, `severity`), stored with photo bytes in `selangor_monitoring.pothole_reports`.
+   - **Shared Gemini Free-Tier Rate Pacer (`services/gemini_rate_limit.py`, 21 Dec 2026):** Coordinates all Gemini API requests across `Flood_News_Collector.py`, `X_Flood_Collector.py`, and `Pothole_Collector.py` (`5.5s` spacing for Flash Lite `≤ 11 RPM`, `13s` for Flash `≤ 4.6 RPM`, `65s` cooldown on HTTP 429, plus `priority=True` `1.5s` fast slot for live community pothole uploads) to prevent AI Studio free-tier RPM spikes.
 
 3. **30m ESA Copernicus GLO-30 DEM & 3D Elevation Layer (`selangor_dem.py`, `dem_control.js`)**
    - Local 30m bare-earth elevation archive (`services/selangor_dem.npz`, ~21.4 MB) + pre-rendered 3D hillshade hypsometric overlay (`services/selangor_dem_overlay.png`, clipped strictly to Selangor/KL/Putrajaya).
@@ -36,7 +37,7 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
      - `tide_service.py` fetches free hourly Port Klang sea-level height (`3.00°N, 101.39°E`) from Open-Meteo Marine (3h refresh, disk-cached in `port_klang_tide_cache.json`, with a 4-constituent `M2/S2/K1/O1` harmonic fallback).
      - `flood_ml.py` auto-detects empirically tidal Selangor gauges (**23 gauges** with `r = 0.45–0.992`, per-station amplitude `alpha` & upstream lag `-0.5h..+3.0h` fitted strictly on the training split) and trains **separate residual Ridge models for Tidal vs. Inland gauges** + a tide-aware calibrated Logistic Alert classifier.
      - Unbiased bidirectional exponentially saturating physics (`tau = 1.2h`) allows receding rivers and outgoing tides to step down cleanly below Alert instead of clamping slopes to zero.
-     - **24h Flatline / Stuck-Sensor QC (WMO / Nevo et al., 2022):** Automatically flags and suppresses JPS gauges frozen within `≤ 1 cm` over `≥ 18h` (`≥ 8` readings) while reporting `Alert/Warning/Danger` (e.g. `BSBM0004` stuck at `2.80 m` for 7 days).
+     - **7-Day Flatline / Stuck-Sensor QC (WMO / Nevo et al., 2022; widened 21 Dec 2026):** Automatically flags and suppresses JPS gauges frozen within `≤ 1 cm` over `≥ 18h` (`≥ 8` readings) across a 7-day lookback window while reporting `Alert/Warning/Danger` (e.g. `BSBM0004` stuck at `2.80 m` remains filtered even immediately after weekend PC restarts).
      - **Chronological 25% Holdout Verification (Live **`Accuracy & Tide`** scorecard on `Flood Outlook` bar & `/full/api/forecast-accuracy`):** `+1h` RMSE `6.0 cm` (`+33.6%` skill, `76.9%` crossing precision), `+3h` RMSE `11.5 cm` (`+56.4%` skill, `88.9%` precision, tidal RMSE cut `73.0 → 19.1 cm`), `+6h` RMSE `15.4 cm` (`+61.4%` skill, `85.7%` precision / `78.3%` recall).
    - **Nevo et al. (2022) Operational Upgrades (17 Dec 2026):**
      - **Hindcast + Forecast Rain Coupling:** `+1h / +3h / +6h` river projections query `StormWatchService.forecast_rain_at()` at each river gauge's exact coordinates and add a conservative, soil-wetness-adjusted future river lift when incoming rain is Moderate/Heavy (`≥ 7.0 mm/6h`; light rain adds `0.0 m` to prevent false alarms).
@@ -45,16 +46,17 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
    - Connected 30m DEM terrain flood spread with D8 downhill routing and RFC 7946 dry-hill hole cutouts (`rings_to_geojson_geometry`).
    - Note: Clicking Flood Outlook time horizons does **not** auto-toggle the 3D Elevation DEM layer.
 
-5. **48-Hour AI Ensemble `Storm Watch (AI)` (`storm_watch.py`, `storm_watch_ui.js`)** *(Built 16–17 Dec 2026)*
-   - Powered by **free open-data ECMWF AIFS ENS** (51-member AI ensemble, `0.25°` / ~25 km, `CC BY 4.0`) fetched directly from `dynamical.org` S3 Icechunk store (`icechunk`, `zarr`, `xarray`), refreshed every 45 minutes with disk caching (`services/storm_watch_cache.json`, schema v5).
-   - Combined with live official **METMalaysia warnings** (`https://api.data.gov.my/weather/warning?limit=20`, refreshed every 15 minutes).
-   - **16 smooth 3-hour frames (48h)** with Play/Pause animation, timeline scrubber, quick jumps (`Now`, `+6h`, `+12h`, `+24h`, `+36h`, `+48h`), draggable panel (position persisted in `localStorage`), and clickable SVG `p10–p90` uncertainty chart.
-   - **`Likely (p50)` vs `Worst-Case (p90)`** toggle + **51-member agreement confidence %**.
-   - **Exact Selangor District Polygon Masking:** Chart bars, peak district readout, and peak coordinates are computed strictly inside the 11 real district polygons from `SelangorMonitoring.geolibre` on the exact upsampled smooth radar grid (`factor=4`), preventing offshore Straits of Malacca or neighbouring Pahang/Perak rain from leaking into Selangor stats.
-   - **Graduated Isohyet Contour Map Styling & Glowing Peak District Outlines:** Trace drizzle (`< 2.5 mm/6h`) stays cleanly dark/unshaded. Above `2.5 mm/6h`, renders an 8-band progressive radar fill (`2.5 → 3.5 → 5.0 → 7.0 → 11.0 → 15.0 → 24.0 → 35.0 mm/6h`) paired with graduated contour outlines (`selangor-storm-watch-outline`) clipped strictly beneath `layer-selangor-state-mask`, plus glowing colour-coded **Peak District boundary outlines** (supporting tied peak districts within `0.1 mm`, e.g., `Petaling, KL & Gombak`), and toggleable `0.12°` (~13 km) surface wind direction arrows (`→ Wind`). Cache schema `v6` also stores compact `short_grids` for sub-millisecond `forecast_rain_at()` lookups by `FloodForecaster`.
-   - **Honest JPS Malaysia Rain Standardisation:** Displays the raw transparent `Model 25 km avg: X.X mm/6h` alongside a calibrated **`Est. local gauge burst: ~lo–hi mm/hr`** (`1.7x–2.5x`, midpoint `2.1x`, validated against the 16 Dec Klang storm where `7.7 mm/6h` model avg produced `17–22 mm/hr` at live JPS gauges) and JPS legend (`Light 1–10/h`, `Mod 11–30/h`, `Heavy 31–60/h`, `V.Heavy >60/h`).
-   - **`Preview Peak on 30m DEM Terrain`** one-click button routes the forecast peak's realistic JPS-equivalent local burst directly onto the 30m Copernicus DEM terrain engine.
-   - **WeatherNext 3 Ready:** Designed with a clean provider abstraction so **Google WeatherNext 3 (`0.1°` hourly)** can drop straight into Storm Watch once Google approves the user's submitted WeatherNext data access request.
+5. **48-Hour Multi-Model AI Ensemble `Storm Watch (AI)` — Combined (WeatherNext 3 + ECMWF AIFS · 115 Members) (`storm_watch.py`, `weathernext_login.py`, `storm_watch_ui.js`)** *(Upgraded 21 Dec 2026)*
+   - **Default Mode — Combined Multi-Model Ensemble (`115 AI members · 6h aligned`):**
+     - Blends **Google DeepMind WeatherNext 3** (64 members, `0.1°`) and **ECMWF AIFS ENS** (51 members, `0.25°`) on matching 3-hour UTC boundaries `[T-6h, T]` projected onto WeatherNext 3's `0.1°` grid (upsampled to `0.05°` smooth contours), using variance-propagated 6h quantiles (`rho = 0.55`), horizon-aware weighting (**65% WN3 / 35% AIFS** for `0–24h`, **50% / 50%** for `24–48h`), and ensemble-weighted 115-member rain probability.
+     - Displays an explicit **Model Agreement** badge (`✓ Both models agree · Rain/Dry` vs `⚠ Models split · WeatherNext 3 / ECMWF AIFS wetter`) alongside exact per-model `WN3 vs AIFS` `mm/6h` values in the panel, peak tooltip, and Ask Hermes (`storm_watch_48h`).
+     - Feeds the 115-member combined rainfall signal directly into `FloodForecaster.forecast_rain_at()` (`~0.14 ms` cached spatial lookup).
+   - **Individual Model Views (`3-way switcher`):**
+     - **`WeatherNext 3 (0.1° · 1h)`:** Streams directly from Google's free, non-Requester-Pays sharded Zarr v3 store (`gs://weathernext_3_0_0_statistics/zarr/predictions.zarr`, group `res_0p1`) via `google-cloud-storage` async Range reads on a single `[1, 48, 45, 45]` Selangor sub-chunk (~9–19s live refresh, cached in `services/storm_watch_wn3_cache.json`). Emits **~42–43 native hourly `mm/hr` frames** for crisp local convective storm detail.
+     - **`ECMWF AIFS (0.25° · 6h)`:** Free 51-member open data via `dynamical.org` (cached in `services/storm_watch_cache.json`). Serves as both an independent comparison benchmark and an **automatic zero-crash fallback** on fresh clones without Google credentials.
+   - **Portable Handover Auth (`services/weathernext_login.py`):**
+     - Supports 3 zero-code handover modes: (1) `GOOGLE_APPLICATION_CREDENTIALS` service account JSON, (2) standard `gcloud` ADC, or (3) a **one-time browser login** (`py services/weathernext_login.py`) via Google's official verified `earthengine-api` OAuth client (uses `truststore` to trust the OS certificate store on Windows/WARP networks; silently refreshes on every future launch with `project=None` and zero billing/Requester Pays).
+   - Combined with live official **METMalaysia warnings** (`https://api.data.gov.my/weather/warning?limit=20`, refreshed every 15 minutes), exact 11-district polygon masking, 8-band graduated isohyet contours + glowing peak-district outlines, toggleable 10m wind arrows, draggable panel, and one-click **`Preview Peak on 30m DEM Terrain`**.
 
 6. **Front-Page `Live Rain Runoff` & `Simulate Rain` (`live_runoff_ui.js`, `flood_forecast.py`, `forecast_bar.js`)** *(Built 16 Dec 2026)*
    - Both **`[Live Rain Runoff · N]`** (blue, with 60s auto-updating count badge of actively raining JPS gauges) and **`[Simulate Rain]`** (amber, promoted out of hidden `Flood forecast` bar) sit permanently on the bottom-left front-page dock.
@@ -99,11 +101,12 @@ All paths below are relative to `D:\Downloads\GeoLibre\Selangor_Monitoring_Combi
 | `services/selangor_dem.py` | 30m Copernicus GLO-30 DEM loader, bare-earth filter, D8 downhill routing, `connected_terrain_spread`, `multi_point_terrain_spread`, `rings_to_geojson_geometry`, and hillshade PNG builder |
 | `services/selangor_dem.npz` | Cached 30m Copernicus DEM elevation matrix for Selangor (~21.4 MB) |
 | `services/selangor_dem_overlay.png` | Pre-rendered Selangor-clipped 3D hillshade elevation PNG (~2.5 MB) |
-| `services/flood_forecast.py` | 1–6h tide-aware hybrid flood risk nowcast, 24h flatline stuck-sensor QC, `simulate_rain_multi()`, `live_rain_runoff()`, and `accuracy_summary()` |
+| `services/flood_forecast.py` | 1–6h tide-aware hybrid flood risk nowcast, 7-day flatline stuck-sensor QC, `simulate_rain_multi()`, `live_rain_runoff()`, and `accuracy_summary()` |
 | `services/flood_ml.py`, `services/flood_ml_model.json` | Tide-aware split Tidal/Inland residual Ridge + calibrated Logistic v2 models trained on live JPS history with chronological holdout scorecard |
 | `services/tide_service.py` | Live Port Klang sea-level & tide service (Open-Meteo Marine + 4-constituent `M2/S2/K1/O1` harmonic fallback, disk-cached in `port_klang_tide_cache.json`) |
 | `services/road_impact.py`, `services/road_impact_ui.js`, `services/selangor_infra.json` | Selangor OSM Road & Critical Infrastructure flood-exposure engine, full highway corridor gradient overlay, and cached OSM dataset (`117` hospitals, `66` Bomba, `1,198` PPS, `13,583` roads) |
-| `services/storm_watch.py` | 48h AI Ensemble Storm Watch (`ECMWF AIFS ENS` via `dynamical.org` Icechunk + METMalaysia warnings, exact 11-district polygon masks, 8-band contours, wind arrows, JPS burst downscaling, disk cache `storm_watch_cache.json`) |
+| `services/storm_watch.py`, `services/weathernext_login.py` | Multi-model 48h AI Storm Watch (**Combined 115-member** blend + **Google WeatherNext 3** `0.1°` hourly via sharded GCS Zarr v3 + **ECMWF AIFS ENS** `0.25°` 6h fallback + METMalaysia warnings) and portable one-time Google OAuth / ADC helper |
+| `services/gemini_rate_limit.py` | Shared Gemini API free-tier rate pacer & 429 cooldown coordinator used by News, X, and Pothole collectors |
 | `services/Flood_News_Collector.py`, `Flood_News_Places.json`, `Flood_News_Areas.geojson` | Online flood news scraper, 2-stage AI filter, and Selangor geolocation |
 | `services/X_Flood_Collector.py`, `X_Flood_Queries.json` | Hourly multilingual (EN/BM/ZH) X flood collector with persisted 100-post/day MYT ledger |
 | `services/Pothole_Collector.py`, `Pothole_Queries.json` | X pothole collector + community photo upload + Gemini Vision verification |
@@ -127,7 +130,14 @@ All paths below are relative to `D:\Downloads\GeoLibre\Selangor_Monitoring_Combi
 - **Installed Python packages** (see `requirements.txt`):
   - `psycopg[binary]>=3.2,<4`
   - `numpy`
-  - `icechunk`, `zarr`, `xarray` *(required for ECMWF AIFS ENS Storm Watch)*
+  - `icechunk`, `zarr`, `xarray` *(required for ECMWF AIFS ENS & WeatherNext 3 Storm Watch)*
+  - `gcsfs`, `earthengine-api`, `truststore` *(required for Google WeatherNext 3 GCS auth & Windows OS certificate store trust)*
+- **One-Time WeatherNext 3 Setup on a New PC:**
+  ```powershell
+  py -m pip install -r requirements.txt
+  py .\services\weathernext_login.py
+  ```
+  *(Only needed once per PC using any WeatherNext-approved Google account; refreshes silently on every future launch. If skipped, Storm Watch automatically falls back to free ECMWF AIFS ENS.)*
 - **Node.js:** v26+ (for `Start_Hermes_Chat.cjs` and `node --check`)
 - **PostgreSQL + PostGIS:** `127.0.0.1:5432`, database `Selangor Geolibre Dashboard`, user `postgres`
 - **Environment variables** (stored in Windows User Registry `HKCU\Environment` — **NEVER commit to git**):
@@ -186,7 +196,7 @@ Share `https://<name>.trycloudflare.com/full/`.
 | `/full/project.geolibre.json` | Dynamic hosted GeoLibre project pointing to current origin's map feeds |
 | `/full/api/forecast-accuracy` | Live Port Klang tide status + chronological holdout verification scorecard (`+1h / +3h / +6h` RMSE, skill %, tidal/inland breakdown, alert precision/recall) |
 | `/full/api/road-impact?mode=live\|simulate\|forecast\|facilities` | Selangor OSM road & critical facility spatial flood exposure + full affected highway corridor gradients (gzipped) |
-| `/full/api/storm-watch?scenario=p50\|p90&refresh=0\|1` | 48h ECMWF AIFS ENS + METMalaysia warnings payload (gzipped) |
+| `/full/api/storm-watch?scenario=p50\|p90&provider=auto\|combined\|weathernext3\|ecmwf_aifs_ens&refresh=0\|1` | 48h Combined 115-member blend, Google WeatherNext 3 (`0.1°` 1h), or ECMWF AIFS ENS (`0.25°` 6h) + METMalaysia warnings payload (gzipped) |
 | `/full/api/live-rain-runoff?metric=1h\|today&min_mm=11&count_only=0\|1` | Live JPS raining-gauge 30m DEM runoff basins, flow lines, gauge pins & badge counts (gzipped) |
 | `/full/api/simulate-rain?spots=lon,lat,rain;...&wetness=live&horizon=3` | Multi-spot interactive 30m DEM rainfall simulator (gzipped) |
 | `/full/api/elevation?lon=...&lat=...` | Bilinearly interpolated 30m Copernicus elevation + zone name |
@@ -233,7 +243,7 @@ Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 | `show_jps_station_on_map` | Emit clickable **Show on map** button zooming to a station |
 | `visualize_on_map` | Emit clickable **Visualize on map** button toggling layers, callouts & district focus |
 | `flood_risk_forecast` | Query the 1–6h tide-aware hybrid JPS + ML v2 flood risk forecast (includes live Port Klang tide & holdout verification metrics) |
-| `storm_watch_48h` | Query the 48h ECMWF AIFS ENS AI Storm Watch + METMalaysia warnings |
+| `storm_watch_48h` | Query the 48h Combined (WeatherNext 3 + ECMWF AIFS · 115 members) AI Storm Watch, inter-model agreement, and METMalaysia warnings |
 | `road_flood_impact` | Query Selangor OSM highways, hospitals, Bomba & PPS intersecting active Live Runoff or 1–6h Flood Forecast zones |
 
 ---
@@ -258,17 +268,14 @@ Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 6. **MapLibre `isStyleLoaded()` Caveat (CRITICAL):**
    - Calling `map.addSource(...)` or `source.setData(...)` on a GeoJSON source immediately makes `map.isStyleLoaded()` return `false` while MapLibre's worker parses tiles. Never gate `map.addLayer(...)` on `map.isStyleLoaded()` after `addSource`/`setData`; use `isStyleReady(map)` (`map.isStyleLoaded() || map.getStyle()?.layers?.length > 0`) **before** adding sources/layers.
 7. **Runtime Caches Excluded from Git:**
-   - `services/storm_watch_cache.json` and `services/port_klang_tide_cache.json` are auto-generated runtime caches; both are `.gitignore`d and never committed.
+   - `services/storm_watch_cache.json`, `services/storm_watch_wn3_cache.json`, and `services/port_klang_tide_cache.json` are auto-generated runtime caches; all are `.gitignore`d and never committed.
 
 ---
 
 ## 8. Roadmap & Pending Next Steps
 
-1. **Google WeatherNext 3 Integration (`storm_watch.py`):**
-   - The user has submitted Google DeepMind's **WeatherNext 3 Data Request Form** (`developers.google.com/weathernext`) for free research/pre-computed access (`0.1°` / ~10 km resolution, hourly updates — ~2.5× sharper than ECMWF AIFS's `0.25°` / 6-hourly feed).
-   - Once approval arrives, add a `'weathernext3'` provider inside `services/storm_watch.py` returning the exact same `timeline` + `frames` payload format (zero UI rewrite needed; adjust the `0.1°` local burst downscaling factor from `1.7x–2.5x` down to `~1.15x–1.5x` since `0.1°` averages over a much smaller ~10 km square).
-2. **Real-World Validation & Calibration:**
-   - Continue comparing `Storm Watch (AI)` predictions and `Live Rain Runoff` basins against actual Selangor afternoon rainstorms and JPS gauge peaks to fine-tune thresholds and document accuracy for supervisor review (Dr. Chua).
-3. **Optional Future Enhancements:**
-   - Add a `storm_watch` historical verification log (forecast vs. observed JPS rain) for academic evaluation.
+1. **Real-World Validation & Calibration (WeatherNext 3 vs. ECMWF AIFS vs. Live JPS Gauges):**
+   - Compare `WeatherNext 3 (0.1° 1h)` and `ECMWF AIFS (0.25° 6h)` predictions side-by-side against actual Selangor afternoon thunderstorms and JPS gauge peaks to document model accuracy for supervisor review.
+2. **Optional Future Enhancements:**
+   - Add a `storm_watch` historical verification log (WeatherNext 3 vs. AIFS vs. observed JPS rain) for academic evaluation.
    - Explore adding drainage/retention-pond vectors or river cross-section data if JPS provides them to improve urban runoff realism beyond bare-earth 30m DEM terrain.

@@ -469,7 +469,8 @@ class FloodForecaster:
             return {}
         if now_mono - self._stuck_checked_mono < 600.0 and self._stuck_checked_mono > 0.0:
             return self._stuck_sensors
-        since = now_utc - timedelta(hours=24)
+        # Look back 7 days so frozen sensors stay caught even right after a weekend PC restart.
+        since = now_utc - timedelta(days=7)
         stuck = {}
         try:
             with self.store.connect() as db:

@@ -421,8 +421,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         params = parse_qs(query, max_num_fields=8)
         scenario = params.get('scenario', ['p50'])[0]
         step = params.get('step', [None])[0]
+        provider = params.get('provider', ['auto'])[0]
         refresh = params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
-        self.json(sw.get_payload(scenario=scenario, step=step, force_sync=refresh), compress=True)
+        self.json(sw.get_payload(scenario=scenario, step=step, force_sync=refresh, provider=provider), compress=True)
 
     def forecast_accuracy_query(self):
         forecaster = getattr(self.server, 'flood_forecaster', None)

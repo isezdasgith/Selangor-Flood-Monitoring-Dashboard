@@ -361,11 +361,14 @@ def _verify_via_gemini(raw_bytes, mime):
     tried = set()
     queue = list(models)
     discovered = False
+    from gemini_rate_limit import note_rate_limited, wait_gemini_slot
     while queue:
         model = queue.pop(0)
         if not model or model in tried:
             continue
         tried.add(model)
+        if not wait_gemini_slot(model, priority=True):
+            continue
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
         request = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
         try:
@@ -386,6 +389,8 @@ def _verify_via_gemini(raw_bytes, mime):
             except Exception:
                 pass
             print(f'Potholes AI ({model}): HTTP {error.code} {detail}', flush=True)
+            if error.code == 429:
+                note_rate_limited(model)
             if error.code in (400, 401, 403):
                 return None
             if error.code == 404 and not queue and not discovered and not configured:
@@ -484,8 +489,11 @@ def verify_x_pothole_post(raw_text):
         'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.0},
     }
     encoded = json.dumps(payload).encode('utf-8')
+    from gemini_rate_limit import note_rate_limited, wait_gemini_slot
     for model in models:
         if not model:
+            continue
+        if not wait_gemini_slot(model):
             continue
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
         request = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
@@ -497,7 +505,11 @@ def verify_x_pothole_post(raw_text):
             parsed = _parse_text_verify_json(text)
             if parsed is not None:
                 return parsed
-        except (OSError, HTTPError, ValueError, LookupError, TypeError):
+        except HTTPError as err:
+            if err.code == 429:
+                note_rate_limited(model)
+            continue
+        except (OSError, ValueError, LookupError, TypeError):
             continue
     return None
 

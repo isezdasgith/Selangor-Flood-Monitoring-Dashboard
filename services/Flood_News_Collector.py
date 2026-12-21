@@ -203,8 +203,11 @@ def verify_flood_news_article(headline, paragraphs):
         'generationConfig': {'responseMimeType': 'application/json', 'temperature': 0.0},
     }
     encoded = json.dumps(payload).encode('utf-8')
+    from gemini_rate_limit import note_rate_limited, wait_gemini_slot
     for model in models:
         if not model:
+            continue
+        if not wait_gemini_slot(model):
             continue
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
         req = Request(url, data=encoded, headers={'Content-Type': 'application/json', 'Accept': 'application/json'})
@@ -232,7 +235,11 @@ def verify_flood_news_article(headline, paragraphs):
                 'specific_locations': locs,
                 'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
             }
-        except (OSError, HTTPError, ValueError, LookupError, TypeError):
+        except HTTPError as err:
+            if err.code == 429:
+                note_rate_limited(model)
+            continue
+        except (OSError, ValueError, LookupError, TypeError):
             continue
     return None
 

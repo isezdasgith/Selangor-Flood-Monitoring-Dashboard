@@ -142,7 +142,7 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/flood-forecast', filters));
   server.registerTool('storm_watch_48h', {
-    description: 'Query the dashboard’s 48-hour AI ensemble Storm Watch (ECMWF AIFS ENS 51-member global AI ensemble via dynamical.org + live official METMalaysia warnings) for Selangor, Kuala Lumpur, and Putrajaya. Returns Likely (p50) and Worst-Case (p90) 6-hour rainfall totals, estimated peak hourly bursts, ensemble agreement percentages, peak districts over the next 48 hours, and any active METMalaysia warnings. Keep this clearly distinguished from live JPS 1-6h river flood forecasts.',
+    description: 'Query the dashboard’s 48-hour AI ensemble Storm Watch powered by Combined (Google DeepMind WeatherNext 3 64-member 0.1° + ECMWF AIFS ENS 51-member 0.25° = 115 AI members, with automatic fallback to ECMWF AIFS ENS when WeatherNext 3 is not configured) + live official METMalaysia warnings for Selangor, Kuala Lumpur, and Putrajaya. Returns Likely (p50) and Worst-Case (p90) rainfall totals, estimated peak hourly bursts, ensemble agreement percentages, inter-model agreement (WeatherNext 3 vs ECMWF AIFS), peak districts over the next 48 hours, and any active METMalaysia warnings. Keep this clearly distinguished from live JPS 1-6h river flood forecasts.',
     inputSchema: z.object({
       district: district.optional(),
     }),

@@ -157,6 +157,78 @@
       line-height: 1.35;
     }
     .sw-warning strong { color: #fcd34d; }
+    .sw-provider {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr 1fr;
+      gap: 4px;
+      padding: 2px;
+      border-radius: 7px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(100, 116, 139, 0.35);
+    }
+    .sw-provider button {
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: #94a3b8;
+      padding: 3px 4px;
+      font: 600 10px/1.15 system-ui, sans-serif;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+    }
+    .sw-provider button small {
+      font-size: 8.6px;
+      font-weight: 500;
+      opacity: 0.82;
+    }
+    .sw-provider button[aria-pressed="true"][data-provider="combined"] {
+      background: linear-gradient(135deg, #4f46e5, #0284c7);
+      border-color: #818cf8;
+      color: #ffffff;
+    }
+    .sw-provider button[aria-pressed="true"][data-provider="weathernext3"] {
+      background: linear-gradient(135deg, #0f766e, #0284c7);
+      border-color: #5eead4;
+      color: #ffffff;
+    }
+    .sw-provider button[aria-pressed="true"][data-provider="ecmwf_aifs_ens"] {
+      background: #334155;
+      border-color: #94a3b8;
+      color: #ffffff;
+    }
+    .sw-agree-row {
+      margin-top: 4px;
+      padding-top: 4px;
+      border-top: 1px solid rgba(148, 163, 184, 0.18);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      font-size: 9.8px;
+    }
+    .sw-agree-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 9.5px;
+    }
+    .sw-agree-ok {
+      background: rgba(16, 185, 129, 0.18);
+      border: 1px solid rgba(52, 211, 153, 0.45);
+      color: #6ee7b7;
+    }
+    .sw-agree-split {
+      background: rgba(245, 158, 11, 0.18);
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      color: #fde68a;
+    }
     .sw-scenario {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -356,7 +428,7 @@
   toggleBtn.id = 'selangor-storm-watch-toggle';
   toggleBtn.type = 'button';
   toggleBtn.textContent = 'Storm Watch (AI)';
-  toggleBtn.title = '48-hour AI Ensemble Storm Watch (ECMWF AIFS ENS 51 members + METMalaysia warnings)';
+  toggleBtn.title = '48-hour AI Ensemble Storm Watch (Combined WeatherNext 3 + ECMWF AIFS · 115 AI members + METMalaysia warnings)';
   toggleBtn.setAttribute('aria-pressed', 'false');
   root.appendChild(toggleBtn);
 
@@ -368,7 +440,7 @@
     <div class="sw-head" title="Drag to move Storm Watch panel">
       <div class="sw-title">
         <strong><span class="sw-grip" aria-hidden="true">⋮⋮</span>Storm Watch · 48h AI Ensemble</strong>
-        <span class="sw-sub" data-sw-model>ECMWF AIFS ENS (51 members · 0.25°)</span>
+        <span class="sw-sub" data-sw-model>Combined (WeatherNext 3 + ECMWF AIFS) · 115 AI members</span>
       </div>
       <div class="sw-head-actions">
         <button type="button" data-sw-refresh title="Refresh latest ensemble run">↻</button>
@@ -376,18 +448,23 @@
       </div>
     </div>
     <div class="sw-warning" data-sw-warning hidden></div>
+    <div class="sw-provider" data-sw-provider-bar role="group" aria-label="AI Weather Model">
+      <button type="button" data-provider="combined" aria-pressed="true" title="Combined Multi-Model Ensemble: Google WeatherNext 3 (64) + ECMWF AIFS (51) = 115 AI members on a common 6h scale"><span>Combined</span><small>WN3 + AIFS · 115</small></button>
+      <button type="button" data-provider="weathernext3" aria-pressed="false" title="Google DeepMind WeatherNext 3 (0.1° ~10 km · hourly · 64 members)"><span>WeatherNext 3</span><small>0.1° · 1h</small></button>
+      <button type="button" data-provider="ecmwf_aifs_ens" aria-pressed="false" title="ECMWF AIFS ENS open data (0.25° ~25 km · 6h · 51 members)"><span>ECMWF AIFS</span><small>0.25° · 6h</small></button>
+    </div>
     <div class="sw-scenario" role="group" aria-label="Ensemble scenario">
       <button type="button" data-scenario="p50" aria-pressed="true">Likely (p50)</button>
       <button type="button" data-scenario="p90" aria-pressed="false">Worst-Case (p90)</button>
     </div>
     <div class="sw-chart-wrap">
       <div class="sw-chart-head">
-        <strong>Selangor Peak Rain (mm / 6h)</strong>
+        <strong data-sw-chart-title>Selangor Peak Rain (mm / hr)</strong>
         <span data-sw-band-note>Shaded: p10–p90 spread</span>
       </div>
       <svg class="sw-svg" viewBox="0 0 320 84" data-sw-svg></svg>
     </div>
-    <div class="sw-readout" data-sw-readout>Loading 51-member ECMWF AI ensemble for Selangor…</div>
+    <div class="sw-readout" data-sw-readout>Loading AI ensemble forecast for Selangor…</div>
     <div class="sw-scale-row">
       <div class="sw-scale" title="Aligned to official JPS Malaysia local rain-gauge intensity (mm/hr)">
         <div><div class="sw-scale-bar" style="background:#38bdf8;"></div>Light<span class="sw-scale-sub">1–10/h</span></div>
@@ -395,7 +472,7 @@
         <div><div class="sw-scale-bar" style="background:#fb923c;"></div>Heavy<span class="sw-scale-sub">31–60/h</span></div>
         <div><div class="sw-scale-bar" style="background:#ef4444;"></div>V.Heavy<span class="sw-scale-sub">&gt;60/h</span></div>
       </div>
-      <label class="sw-wind-toggle" title="Toggle 10m surface wind direction arrows (3h forecast)">
+      <label class="sw-wind-toggle" title="Toggle 10m surface wind direction arrows">
         <input type="checkbox" checked data-sw-wind-chk>
         <span>→ Wind</span>
       </label>
@@ -405,7 +482,7 @@
     </div>
     <div class="sw-meta">
       <span data-sw-init>Run: —</span>
-      <span>Free open data · dynamical.org</span>
+      <span data-sw-source>Google DeepMind · GCS Zarr</span>
     </div>
   `;
 
@@ -429,9 +506,13 @@
 
   const modelEl = card.querySelector('[data-sw-model]');
   const warningEl = card.querySelector('[data-sw-warning]');
+  const chartTitleEl = card.querySelector('[data-sw-chart-title]');
   const svgEl = card.querySelector('[data-sw-svg]');
   const readoutEl = card.querySelector('[data-sw-readout]');
   const initEl = card.querySelector('[data-sw-init]');
+  const sourceEl = card.querySelector('[data-sw-source]');
+  const providerBarEl = card.querySelector('[data-sw-provider-bar]');
+  const providerBtns = Array.from(card.querySelectorAll('[data-provider]'));
   const demBtn = card.querySelector('[data-sw-dem]');
   const windChk = card.querySelector('[data-sw-wind-chk]');
   const refreshBtn = card.querySelector('[data-sw-refresh]');
@@ -445,9 +526,12 @@
 
   let enabled = false;
   let showWind = true;
+  let provider = 'auto';
+  let activeProvider = 'combined';
   let scenario = 'p50';
   let stepIdx = 0;
-  let payloadByScenario = { p50: null, p90: null };
+  let payloadByKey = {};
+  const currentPayload = () => payloadByKey[`${activeProvider}:${scenario}`] || null;
   let playTimer = null;
   let demPreviewOn = false;
   let lastDemGeoJson = null;
@@ -566,12 +650,16 @@
 
   function showPeakTip(lngLat, pinned = false) {
     const map = getMap();
-    const data = payloadByScenario[scenario];
+    const data = currentPayload();
     const t = data?.timeline?.[stepIdx];
     if (!map || !t) return;
+    const is1h = data.unit_mode === 'mm_1h';
     const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
-    const mm6 = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
-    if (mm6 < 2.5) {
+    const val = is1h
+      ? (scenario === 'p90' ? t.selangor_p90_mm_1h : t.selangor_p50_mm_1h)
+      : (scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h);
+    const cutoff = is1h ? 0.5 : 2.5;
+    if (val < cutoff) {
       hidePeakTip();
       return;
     }
@@ -579,18 +667,25 @@
     const cat = scenario === 'p90' ? t.p90_category : t.p50_category;
     const catClass = 'sw-cat-' + cat.split(' ')[0];
     const agree = scenario === 'p90'
-      ? `${t.agree_heavy_pct}% of ${data.ensemble_members} AI members ≥ Heavy`
-      : `${t.agree_mod_pct}% of ${data.ensemble_members} AI members agree`;
+      ? `${t.agree_heavy_pct}% of ${data.ensemble_members} AI members ≥ Moderate/Heavy`
+      : `${t.agree_mod_pct}% of ${data.ensemble_members} AI members predict rain`;
+    const unitLbl = is1h ? 'mm/hr' : 'mm/6h';
+    const gridLbl = is1h ? '~10 km' : (data.provider === 'combined' ? 'blended 0.1°+0.25°' : '~25 km');
+    const mc = data.provider === 'combined' ? t.model_compare : null;
+    const mcLine = mc
+      ? `<div style="color:#a5b4fc;font-size:10px;">${scenario === 'p90' ? mc.p90_label : mc.p50_label} · WN3 ${(scenario === 'p90' ? mc.wn3_p90_mm_6h : mc.wn3_p50_mm_6h).toFixed(1)} vs AIFS ${(scenario === 'p90' ? mc.aifs_p90_mm_6h : mc.aifs_p50_mm_6h).toFixed(1)} mm/6h</div>`
+      : '';
 
     tip.innerHTML =
       `<div class="sw-tip-head">` +
       `<strong>Peak Rain Core · ${pk.district}</strong>` +
       `${pinned ? '<button type="button" class="sw-tip-close" aria-label="Close tooltip">×</button>' : ''}` +
       `</div>` +
-      `<div><strong class="${catClass}">${mm6.toFixed(1)} mm/6h (${cat})</strong> · burst ~<strong>${est1h} mm/hr</strong></div>` +
+      `<div><strong class="${catClass}">${val.toFixed(1)} ${unitLbl} (${cat})</strong> · burst ~<strong>${est1h} mm/hr</strong></div>` +
       `<div style="color:#cbd5e1;">Confidence: ${agree}</div>` +
+      `${mcLine}` +
       `<div style="color:#94a3b8;font-size:10px;">${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</div>` +
-      `<div class="sw-tip-note">Pin marks the center of the broad ~25 km rain core (not just a small circle).</div>`;
+      `<div class="sw-tip-note">Pin marks the center of the ${gridLbl} rain core.</div>`;
 
     tip.classList.toggle('pinned', pinned);
     tip.hidden = false;
@@ -723,7 +818,7 @@
     if (!isStyleReady(map)) {
       clearTimeout(frameRetryTimer);
       frameRetryTimer = setTimeout(() => {
-        const cur = payloadByScenario[scenario];
+        const cur = currentPayload();
         if (enabled && cur?.frames?.[stepIdx]) drawStormFrame(cur.frames[stepIdx]);
       }, 200);
       return;
@@ -737,7 +832,7 @@
     } catch {
       clearTimeout(frameRetryTimer);
       frameRetryTimer = setTimeout(() => {
-        const cur = payloadByScenario[scenario];
+        const cur = currentPayload();
         if (enabled && cur?.frames?.[stepIdx]) drawStormFrame(cur.frames[stepIdx]);
       }, 250);
       return;
@@ -844,7 +939,7 @@
       mapBound = map;
       map.on('styledata', () => {
         if (!enabled) return;
-        const cur = payloadByScenario[scenario];
+        const cur = currentPayload();
         if (cur?.frames?.[stepIdx] && !map.getSource(SW_SOURCE_ID)) {
           drawStormFrame(cur.frames[stepIdx]);
         }
@@ -879,22 +974,26 @@
     }
   }
 
-  function renderChart(timeline) {
+  function renderChart(timeline, is1h) {
     if (!timeline?.length) {
       svgEl.innerHTML = '';
       return;
     }
+    const valOf = (t, key) => is1h
+      ? (key === 'p90' ? (t.selangor_p90_mm_1h ?? 0) : (key === 'p10' ? (t.selangor_p10_mm_1h ?? 0) : (t.selangor_p50_mm_1h ?? 0)))
+      : (key === 'p90' ? (t.selangor_p90_mm_6h ?? 0) : (key === 'p10' ? (t.selangor_p10_mm_6h ?? 0) : (t.selangor_p50_mm_6h ?? 0)));
     const W = 320, H = 84, padL = 24, padR = 6, padT = 10, padB = 18;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const maxVal = Math.max(15, ...timeline.map((t) => Math.max(t.selangor_p90_mm_6h || 0, t.selangor_p50_mm_6h || 0))) * 1.12;
+    const minCeiling = is1h ? 8 : 15;
+    const maxVal = Math.max(minCeiling, ...timeline.map((t) => Math.max(valOf(t, 'p90'), valOf(t, 'p50')))) * 1.12;
     const n = timeline.length;
     const xOf = (i) => padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2);
     const yOf = (v) => padT + plotH - (Math.max(0, v) / maxVal) * plotH;
 
     // Shaded p10–p90 uncertainty polygon.
-    const upper = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(t.selangor_p90_mm_6h).toFixed(1)}`).join(' ');
-    const lower = [...timeline].reverse().map((t, ri) => `${xOf(n - 1 - ri).toFixed(1)},${yOf(t.selangor_p10_mm_6h).toFixed(1)}`).join(' ');
+    const upper = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(valOf(t, 'p90')).toFixed(1)}`).join(' ');
+    const lower = [...timeline].reverse().map((t, ri) => `${xOf(n - 1 - ri).toFixed(1)},${yOf(valOf(t, 'p10')).toFixed(1)}`).join(' ');
 
     const gridLines = [0, Math.round(maxVal * 0.5), Math.round(maxVal * 0.9)].map((gv) => {
       const y = yOf(gv).toFixed(1);
@@ -902,9 +1001,10 @@
         `<text x="${padL - 4}" y="${Number(y) + 3}" fill="#64748b" font-size="8.5" text-anchor="end">${gv}</text>`;
     }).join('');
 
-    const barW = Math.max(6, Math.min(13, (plotW / n) * 0.56));
+    const barW = Math.max(3.5, Math.min(13, (plotW / n) * 0.62));
+    const lblStride = Math.max(4, Math.round(n / 4));
     const bars = timeline.map((t, i) => {
-      const val = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+      const val = valOf(t, scenario);
       const x = xOf(i);
       const y = yOf(val);
       const bh = Math.max(2, padT + plotH - y);
@@ -912,16 +1012,16 @@
       const fill = active
         ? (scenario === 'p90' ? '#fb923c' : '#60a5fa')
         : (scenario === 'p90' ? 'rgba(249,115,22,0.42)' : 'rgba(59,130,246,0.45)');
-      const lbl = (i === 0 || i === Math.floor(n / 2) || i === n - 1 || i % 4 === 0)
+      const lbl = (i === 0 || i === n - 1 || i % lblStride === 0)
         ? `<text x="${x.toFixed(1)}" y="${H - 3}" fill="${active ? '#e2e8f0' : '#64748b'}" font-size="8.5" text-anchor="middle">${t.rel_label}</text>`
         : '';
       return `<g class="sw-bar-hit" data-bar-idx="${i}">` +
-        `<rect x="${(x - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="${fill}" stroke="${active ? '#ffffff' : 'none'}" stroke-width="${active ? '1' : '0'}"/>` +
+        `<rect x="${(x - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="1.5" fill="${fill}" stroke="${active ? '#ffffff' : 'none'}" stroke-width="${active ? '1' : '0'}"/>` +
         `<rect x="${(x - plotW / (2 * n)).toFixed(1)}" y="${padT}" width="${(plotW / n).toFixed(1)}" height="${plotH}" fill="transparent"/>` +
         `${lbl}</g>`;
     }).join('');
 
-    const linePts = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h).toFixed(1)}`).join(' ');
+    const linePts = timeline.map((t, i) => `${xOf(i).toFixed(1)},${yOf(valOf(t, scenario)).toFixed(1)}`).join(' ');
     svgEl.innerHTML =
       `${gridLines}` +
       `<polygon points="${upper} ${lower}" fill="rgba(129, 140, 248, 0.18)"/>` +
@@ -938,7 +1038,8 @@
 
   function renderJumpButtons(timeline) {
     jumpsHost.innerHTML = '';
-    const wantedHours = [0, 6, 12, 24, 36, 48];
+    const maxRel = timeline.length ? (timeline[timeline.length - 1].rel_hours || 48) : 48;
+    const wantedHours = maxRel <= 44 ? [0, 3, 6, 12, 24, 36] : [0, 6, 12, 24, 36, 48];
     const used = new Set();
     for (const wh of wantedHours) {
       let bestIdx = 0, bestDiff = 999;
@@ -962,8 +1063,9 @@
   }
 
   function renderStep() {
-    const data = payloadByScenario[scenario];
+    const data = currentPayload();
     if (!data?.ready) return;
+    const is1h = data.unit_mode === 'mm_1h';
     const timeline = data.timeline || [];
     const frames = data.frames || [];
     stepIdx = Math.max(0, Math.min(timeline.length - 1, stepIdx));
@@ -972,34 +1074,76 @@
 
     const t = timeline[stepIdx];
     const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
-    const mm6 = scenario === 'p90' ? t.selangor_p90_mm_6h : t.selangor_p50_mm_6h;
+    const val = is1h
+      ? (scenario === 'p90' ? (t.selangor_p90_mm_1h ?? 0) : (t.selangor_p50_mm_1h ?? 0))
+      : (scenario === 'p90' ? (t.selangor_p90_mm_6h ?? 0) : (t.selangor_p50_mm_6h ?? 0));
+    const cutoff = is1h ? 0.5 : 2.5;
+    const unitLbl = is1h ? 'mm/hr' : 'mm/6h';
+    const isCombined = data.provider === 'combined';
+    const gridLbl = is1h ? '10 km' : (isCombined ? 'blended' : '25 km');
     const rng = (scenario === 'p90' ? t.p90_est_1h_range : t.p50_est_1h_range)
-      || (mm6 < 2.5 ? [0, Math.max(1, Math.round(mm6 * 2))] : [Math.max(1, Math.round(mm6 * 1.7)), Math.max(2, Math.round(mm6 * 2.5))]);
+      || (val < cutoff ? [0, 1] : [Math.max(1, Math.round(val * 1.2)), Math.max(2, Math.round(val * 1.7))]);
     const cat = scenario === 'p90' ? t.p90_category : t.p50_category;
     const catClass = 'sw-cat-' + cat.split(' ')[0];
     const jpsLabel = cat === 'Dry / Trace' ? 'Dry / Trace' : `JPS ${cat}`;
     const agreePct = scenario === 'p90' ? t.agree_heavy_pct : t.agree_mod_pct;
-    const agreeCount = Math.round((agreePct / 100) * (data.ensemble_members || 51));
+    const members = data.ensemble_members || (isCombined ? 115 : (is1h ? 64 : 51));
+    const agreeCount = Math.round((agreePct / 100) * members);
     const agree = scenario === 'p90'
-      ? `Heavy rain chance: ${agreePct}% (${agreeCount}/${data.ensemble_members} models)`
-      : `Rain chance: ${agreePct}% (${agreeCount}/${data.ensemble_members} AI models)`;
+      ? `Mod/Heavy chance: ${agreePct}% (~${agreeCount}/${members} members)`
+      : `Rain chance: ${agreePct}% (~${agreeCount}/${members} AI members)`;
 
-    if (mm6 < 2.5) {
+    let modelCompareHtml = '';
+    if (isCombined && t.model_compare) {
+      const mc = t.model_compare;
+      const st = scenario === 'p90' ? mc.p90_status : mc.p50_status;
+      const lbl = scenario === 'p90' ? mc.p90_label : mc.p50_label;
+      const wv = scenario === 'p90' ? mc.wn3_p90_mm_6h : mc.wn3_p50_mm_6h;
+      const av = scenario === 'p90' ? mc.aifs_p90_mm_6h : mc.aifs_p50_mm_6h;
+      const isOk = st === 'agree_dry' || st === 'agree_rain';
+      const icon = isOk ? '✓' : '⚠';
+      modelCompareHtml =
+        `<div class="sw-agree-row">` +
+        `<span class="sw-agree-badge ${isOk ? 'sw-agree-ok' : 'sw-agree-split'}">${icon} ${lbl}</span>` +
+        `<span style="color:#94a3b8;">WN3 ${wv.toFixed(1)} · AIFS ${av.toFixed(1)} mm/6h (${mc.w_wn3_pct}/${mc.w_aifs_pct})</span>` +
+        `</div>`;
+    }
+
+    if (chartTitleEl) {
+      chartTitleEl.textContent = is1h
+        ? 'Selangor Peak Rain (mm / hr)'
+        : (isCombined ? 'Selangor Combined Rain (mm / 6h)' : 'Selangor Peak Rain (mm / 6h)');
+    }
+    if (sourceEl) {
+      sourceEl.textContent = data.source_badge || (is1h ? 'Google DeepMind · GCS Zarr' : 'Free open data · dynamical.org');
+    }
+
+    if (val < cutoff) {
       readoutEl.innerHTML =
         `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">Dry / Trace</strong><br>` +
-        `Model 25 km avg: <strong>${mm6.toFixed(1)} mm/6h</strong> · Little to no rain expected<br>` +
-        `<span style="color:#94a3b8;font-size:10px;">${agree} · Valid: ${t.valid_myt} (${scenario === 'p90' ? 'p90' : 'p50'})</span>`;
+        `Model ${gridLbl} avg: <strong>${val.toFixed(1)} ${unitLbl}</strong> · Little to no rain expected<br>` +
+        `<span style="color:#94a3b8;font-size:10px;">${agree} · Valid: ${t.valid_myt} (${scenario === 'p90' ? 'p90' : 'p50'})</span>` +
+        modelCompareHtml;
     } else {
       readoutEl.innerHTML =
         `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">${jpsLabel}</strong><br>` +
         `Est. local gauge burst: <strong class="${catClass}">~${rng[0]}–${rng[1]} mm/hr</strong><br>` +
-        `<span style="color:#94a3b8;font-size:10px;">Model 25 km avg: ${mm6.toFixed(1)} mm/6h · ${agree}</span><br>` +
-        `<span style="color:#94a3b8;font-size:10px;">Valid: ${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</span>`;
+        `<span style="color:#94a3b8;font-size:10px;">Model ${gridLbl} avg: ${val.toFixed(1)} ${unitLbl} · ${agree}</span><br>` +
+        `<span style="color:#94a3b8;font-size:10px;">Valid: ${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</span>` +
+        modelCompareHtml;
     }
 
     timeEl.textContent = `${t.rel_label} · ${t.short_time} MYT`;
     initEl.textContent = `Init: ${data.init_time_myt}`;
     modelEl.textContent = `${data.model_name} · ${data.resolution}`;
+
+    const avail = data.available_providers || [data.provider];
+    if (providerBarEl) {
+      providerBarEl.hidden = avail.length < 2;
+      providerBtns.forEach((b) => {
+        b.setAttribute('aria-pressed', String(b.dataset.provider === data.provider));
+      });
+    }
 
     if (data.warnings?.length) {
       const w = data.warnings[0];
@@ -1012,7 +1156,7 @@
     jumpsHost.querySelectorAll('button').forEach((b) => {
       b.setAttribute('aria-pressed', String(Number(b.dataset.jumpIdx) === stepIdx));
     });
-    renderChart(timeline);
+    renderChart(timeline, is1h);
     if (enabled && frames[stepIdx]) {
       drawStormFrame(frames[stepIdx]);
     }
@@ -1026,25 +1170,49 @@
     renderStep();
   }
 
-  async function loadScenario(sc, forceRefresh = false) {
-    if (!forceRefresh && payloadByScenario[sc]?.ready) {
-      renderJumpButtons(payloadByScenario[sc].timeline);
+  async function loadScenario(sc, forceRefresh = false, reqProvider = provider) {
+    const cacheProv = reqProvider === 'auto' ? activeProvider : reqProvider;
+    const cacheKey = `${cacheProv}:${sc}`;
+    if (!forceRefresh && reqProvider !== 'auto' && payloadByKey[cacheKey]?.ready) {
+      activeProvider = cacheProv;
+      renderJumpButtons(payloadByKey[cacheKey].timeline);
       renderStep();
       return;
     }
+    if (!forceRefresh && reqProvider === 'auto' && payloadByKey[cacheKey]?.ready) {
+      renderJumpButtons(payloadByKey[cacheKey].timeline);
+      renderStep();
+      return;
+    }
+    const loadingName = reqProvider === 'ecmwf_aifs_ens'
+      ? '51-member ECMWF AIFS ENS'
+      : (reqProvider === 'weathernext3'
+        ? 'Google WeatherNext 3 (0.1° hourly) AI ensemble'
+        : 'Combined (WeatherNext 3 + ECMWF AIFS · 115 members)');
     readoutEl.textContent = forceRefresh
-      ? 'Refreshing live 51-member ECMWF AI ensemble from dynamical.org…'
-      : 'Loading 51-member ECMWF AI ensemble for Selangor…';
+      ? `Refreshing live ${loadingName}…`
+      : `Loading ${loadingName} for Selangor…`;
     try {
-      const url = `/full/api/storm-watch?scenario=${encodeURIComponent(sc)}${forceRefresh ? '&refresh=1' : ''}`;
+      const url = `/full/api/storm-watch?scenario=${encodeURIComponent(sc)}&provider=${encodeURIComponent(reqProvider)}${forceRefresh ? '&refresh=1' : ''}`;
       const res = await fetch(url, { cache: 'no-store' });
       const data = await res.json();
       if (!data?.ready) {
         readoutEl.textContent = data?.error || 'Storm Watch data is currently warming up — click ↻ in a few seconds.';
         return;
       }
-      if (forceRefresh) payloadByScenario = { p50: null, p90: null };
-      payloadByScenario[sc] = data;
+      activeProvider = data.provider || 'ecmwf_aifs_ens';
+      if (provider === 'auto') provider = activeProvider;
+      if (forceRefresh) {
+        if (activeProvider === 'combined') {
+          payloadByKey = {};
+        } else {
+          delete payloadByKey[`${activeProvider}:p50`];
+          delete payloadByKey[`${activeProvider}:p90`];
+          delete payloadByKey['combined:p50'];
+          delete payloadByKey['combined:p90'];
+        }
+      }
+      payloadByKey[`${activeProvider}:${sc}`] = data;
       renderJumpButtons(data.timeline);
       renderStep();
     } catch {
@@ -1053,7 +1221,7 @@
   }
 
   async function runDemPreviewForCurrentStep() {
-    const data = payloadByScenario[scenario];
+    const data = currentPayload();
     const t = data?.timeline?.[stepIdx];
     if (!t) return;
     const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
@@ -1106,6 +1274,28 @@
     }
   });
 
+  providerBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextProv = btn.dataset.provider;
+      if (!nextProv || nextProv === activeProvider) return;
+      stopPlayback();
+      const prevRel = currentPayload()?.timeline?.[stepIdx]?.rel_hours ?? 0;
+      provider = nextProv;
+      providerBtns.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+      void loadScenario(scenario, false, nextProv).then(() => {
+        const tl = currentPayload()?.timeline || [];
+        if (tl.length) {
+          let bestI = 0, bestD = 999;
+          tl.forEach((item, idx) => {
+            const d = Math.abs((item.rel_hours ?? 0) - prevRel);
+            if (d < bestD) { bestD = d; bestI = idx; }
+          });
+          setStep(bestI);
+        }
+      });
+    });
+  });
+
   scenarioBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       scenario = btn.dataset.scenario;
@@ -1124,14 +1314,15 @@
       stopPlayback();
       return;
     }
-    const len = payloadByScenario[scenario]?.timeline?.length || 0;
+    const len = currentPayload()?.timeline?.length || 0;
     if (len < 2) return;
     playBtn.setAttribute('aria-pressed', 'true');
     playBtn.textContent = '❚❚';
+    const intervalMs = currentPayload()?.unit_mode === 'mm_1h' ? 550 : 950;
     playTimer = setInterval(() => {
-      const total = payloadByScenario[scenario]?.timeline?.length || 1;
+      const total = currentPayload()?.timeline?.length || 1;
       setStep((stepIdx + 1) % total);
-    }, 950);
+    }, intervalMs);
   });
 
   demBtn.addEventListener('click', () => {

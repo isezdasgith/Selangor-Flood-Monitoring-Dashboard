@@ -1,10 +1,10 @@
-"""48-hour AI Ensemble Storm Watch powered by free ECMWF AIFS ENS (51 members) via dynamical.org
-+ official METMalaysia weather warnings (data.gov.my).
-
-Designed with a clean provider switch so Google WeatherNext 3 (0.1 deg hourly) can be plugged
-into the exact same Storm Watch UI & API once access is approved.
+"""48-hour AI Ensemble Storm Watch powered by Google DeepMind WeatherNext 3 (0.1° hourly, 64-member FGN)
+with automatic fallback & side-by-side comparison to free ECMWF AIFS ENS (51 members, 0.25° 6h) via dynamical.org,
+plus official METMalaysia weather warnings (data.gov.my).
 """
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
@@ -19,15 +19,17 @@ from monitoring_store import MYT, utc_now
 from selangor_dem import PROJECT_PATH, _rdp_simplify, _trace_mask_polygons
 
 CACHE_PATH = Path(__file__).resolve().with_name('storm_watch_cache.json')
-CACHE_SCHEMA_VERSION = 6
+WN3_CACHE_PATH = Path(__file__).resolve().with_name('storm_watch_wn3_cache.json')
+CACHE_SCHEMA_VERSION = 8
 REFRESH_INTERVAL_SECONDS = 45 * 60
 WARNING_REFRESH_SECONDS = 15 * 60
 
-# Provider registry (ready to add 'weathernext3' once Google allowlist approval arrives).
 AIFS_ENS_URL = (
     'https://dynamical-ecmwf-aifs-ens.s3.us-west-2.amazonaws.com/'
     'ecmwf-aifs-ens-forecast/v0.1.0.icechunk'
 )
+WN3_STATS_BUCKET = 'weathernext_3_0_0_statistics'
+WN3_STATS_PREFIX = 'zarr/predictions.zarr'
 MET_WARNING_URL = 'https://api.data.gov.my/weather/warning?limit=20'
 
 # Bounding box wider than Selangor so approaching storms over Straits of Malacca & Pahang are visible.
@@ -70,6 +72,18 @@ RAIN_BANDS_6H = [
     (35.0, '#b91c1c', 0.48, 'Very Heavy'),   # extreme monsoon core
 ]
 
+# Smooth 8-band progressive radar colour ramp calibrated to WeatherNext 3 native 0.1° (~10 km) hourly rainfall (mm/hr).
+RAIN_BANDS_1H = [
+    (0.5,  '#38bdf8', 0.09, 'Light'),        # whisper-faint light-rain fringe
+    (1.2,  '#38bdf8', 0.15, 'Light'),        # light-rain cell
+    (2.5,  '#22d3ee', 0.21, 'Light'),        # active light-to-moderate core
+    (5.0,  '#facc15', 0.28, 'Moderate'),     # JPS Moderate storm cell
+    (10.0, '#eab308', 0.33, 'Moderate'),     # strong Moderate core
+    (15.0, '#fb923c', 0.39, 'Heavy'),        # JPS Heavy thunderstorm cell
+    (25.0, '#ef4444', 0.45, 'Very Heavy'),   # intense storm core
+    (40.0, '#b91c1c', 0.50, 'Very Heavy'),   # extreme convective cell
+]
+
 
 def _jps_storm_category(mm_6h):
     """Classify 6-hour accumulated rain & estimated peak 1h convective burst into JPS terms."""
@@ -83,6 +97,62 @@ def _jps_storm_category(mm_6h):
     if v < 30.0:
         return 'Heavy'
     return 'Very Heavy'
+
+
+def _jps_storm_category_1h(mm_1h):
+    """Classify 0.1° (~10 km) hourly rainfall average into JPS Malaysia local storm intensity tiers."""
+    v = float(mm_1h or 0.0)
+    if v < 0.5:
+        return 'Dry / Trace'
+    if v < 5.0:
+        return 'Light'
+    if v < 15.0:
+        return 'Moderate'
+    if v < 30.0:
+        return 'Heavy'
+    return 'Very Heavy'
+
+
+def _est_peak_1h_from_10km(mm_1h):
+    """Estimate local point-gauge peak from a 0.1° (~10 km) hourly grid cell average (~1.4x convective factor)."""
+    v = max(0.0, float(mm_1h or 0.0))
+    if v < 0.3:
+        return 0.0
+    return round(min(120.0, v * 1.4), 1)
+
+
+def _est_peak_1h_range_from_10km(mm_1h):
+    v = max(0.0, float(mm_1h or 0.0))
+    if v < 0.5:
+        return [0, max(1, int(round(v * 1.5)))]
+    lo = max(1, int(round(min(100.0, v * 1.15))))
+    hi = max(lo + 1, int(round(min(130.0, v * 1.65))))
+    return [lo, hi]
+
+
+def _prob_exceed_from_quantiles(q10, q25, q50, q75, q90, threshold):
+    """Estimate P(X >= threshold) in [0..1] from 64-member quantiles (p10, p25, p50, p75, p90)."""
+    # Vectorized numpy helper over 2D grids.
+    qs = np.stack([q10, q25, q50, q75, q90], axis=0)
+    ps = np.array([0.10, 0.25, 0.50, 0.75, 0.90], dtype=np.float32)
+    out = np.zeros_like(q50, dtype=np.float32)
+    # Above q90 -> extrapolate tail up to 0.10 * (q90 / threshold)
+    m_hi = threshold > q90
+    out[m_hi] = np.clip(0.10 * (q90[m_hi] / max(1e-4, threshold)), 0.0, 0.10)
+    # Below q10 -> >= 90%
+    m_lo = threshold <= q10
+    out[m_lo] = 0.95
+    # Piecewise linear CDF interpolation between adjacent quantile pairs
+    for i in range(4):
+        lo_q, hi_q = qs[i], qs[i + 1]
+        in_seg = (~m_hi) & (~m_lo) & (threshold >= lo_q) & (threshold <= hi_q)
+        if not np.any(in_seg):
+            continue
+        denom = np.maximum(1e-5, hi_q[in_seg] - lo_q[in_seg])
+        frac = (threshold - lo_q[in_seg]) / denom
+        cdf = ps[i] + frac * (ps[i + 1] - ps[i])
+        out[in_seg] = np.clip(1.0 - cdf, 0.0, 1.0)
+    return out
 
 
 def _est_peak_1h_from_6h(mm_6h):
@@ -158,6 +228,26 @@ def _bilinear_sample(grid, lats_desc, lons_asc, lat, lon):
         + grid[r0 + 1, c0 + 1] * dr * dc
     )
     return float(val)
+
+
+def _regrid_bilinear(src_grid, src_lats_desc, src_lons_asc, dst_lats_desc, dst_lons_asc):
+    """Vectorized 2D bilinear regridding from a lat-descending, lon-ascending source grid onto target axes."""
+    h, w = src_grid.shape
+    lat_max, lat_min = float(src_lats_desc[0]), float(src_lats_desc[-1])
+    lon_min, lon_max = float(src_lons_asc[0]), float(src_lons_asc[-1])
+    rf = np.clip((lat_max - dst_lats_desc) / max(1e-6, lat_max - lat_min) * (h - 1), 0.0, h - 1.0)
+    cf = np.clip((dst_lons_asc - lon_min) / max(1e-6, lon_max - lon_min) * (w - 1), 0.0, w - 1.0)
+    r0 = np.minimum(np.floor(rf).astype(int), h - 2)
+    c0 = np.minimum(np.floor(cf).astype(int), w - 2)
+    dr = (rf - r0)[:, None]
+    dc = (cf - c0)[None, :]
+    out = (
+        src_grid[r0[:, None], c0[None, :]] * (1.0 - dr) * (1.0 - dc)
+        + src_grid[r0[:, None], c0[None, :] + 1] * (1.0 - dr) * dc
+        + src_grid[r0[:, None] + 1, c0[None, :]] * dr * (1.0 - dc)
+        + src_grid[r0[:, None] + 1, c0[None, :] + 1] * dr * dc
+    )
+    return out.astype(np.float32)
 
 
 def _wind_arrow_features(u_grid, v_grid, lats_desc, lons_asc, rain_grid):
@@ -339,8 +429,16 @@ def _build_selangor_district_masks(smooth_lats, smooth_lons):
     return masks, union_mask
 
 
-def _peak_tier_color(mm_6h):
-    v = float(mm_6h or 0.0)
+def _peak_tier_color(val, unit_mode='mm_6h'):
+    v = float(val or 0.0)
+    if unit_mode == 'mm_1h':
+        if v >= 25.0:
+            return '#ef4444'
+        if v >= 15.0:
+            return '#fb923c'
+        if v >= 5.0:
+            return '#facc15'
+        return '#38bdf8'
     if v >= 24.0:
         return '#ef4444'
     if v >= 15.0:
@@ -350,13 +448,17 @@ def _peak_tier_color(mm_6h):
     return '#38bdf8'
 
 
-def _build_peak_district_features(district_names, mm_6h):
-    """Emit simplified boundary polygon features for the peak district(s) when rain >= 2.5 mm/6h."""
-    val = float(mm_6h or 0.0)
-    if val < 2.5 or not district_names:
+def _build_peak_district_features(district_names, val_mm, unit_mode='mm_6h'):
+    """Emit simplified boundary polygon features for the peak district(s) above the trace cutoff."""
+    val = float(val_mm or 0.0)
+    cutoff = 0.5 if unit_mode == 'mm_1h' else 2.5
+    if val < cutoff or not district_names:
         return []
     wanted = set(district_names)
-    color = '#ef4444' if val >= 30.0 else ('#fb923c' if val >= 15.0 else ('#facc15' if val >= 7.0 else '#3b82f6'))
+    if unit_mode == 'mm_1h':
+        color = '#ef4444' if val >= 25.0 else ('#fb923c' if val >= 15.0 else ('#facc15' if val >= 5.0 else '#3b82f6'))
+    else:
+        color = '#ef4444' if val >= 30.0 else ('#fb923c' if val >= 15.0 else ('#facc15' if val >= 7.0 else '#3b82f6'))
     feats = []
     for d in _load_selangor_district_polygons():
         if d['name'] not in wanted:
@@ -387,17 +489,22 @@ def _build_peak_district_features(district_names, mm_6h):
     return feats
 
 
-def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_rain=None, peak_point=None, peak_districts=None):
+def _build_frame_geojson(
+    rain_grid, u_grid, v_grid, lats_desc, lons_asc,
+    smooth_rain=None, peak_point=None, peak_districts=None,
+    unit_mode='mm_6h', factor=4,
+):
     """Convert one 2D rainfall + wind grid into smooth radar-contour + wind-arrow + peak-district GeoJSON."""
-    factor = 4
     smooth = smooth_rain if smooth_rain is not None else _upsample_bilinear(rain_grid, factor=factor)
     lon0 = float(lons_asc[0])
     lat0 = float(lats_desc[0])
     step_lon = float(lons_asc[-1] - lons_asc[0]) / (smooth.shape[1] - 1)
     step_lat = float(lats_desc[0] - lats_desc[-1]) / (smooth.shape[0] - 1)
+    bands = RAIN_BANDS_1H if unit_mode == 'mm_1h' else RAIN_BANDS_6H
+    cutoff = 0.5 if unit_mode == 'mm_1h' else 2.5
 
     features = []
-    for idx, (thresh, color, opacity, tier) in enumerate(RAIN_BANDS_6H):
+    for idx, (thresh, color, opacity, tier) in enumerate(bands):
         rings = _trace_mask_polygons(
             smooth >= thresh,
             lon0, lat0, step_lon, step_lat,
@@ -418,14 +525,16 @@ def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_
                 'tier': tier,
                 'fill': color,
                 'fill_opacity': opacity,
-                'mm_6h_min': thresh,
+                'mm_6h_min': thresh if unit_mode == 'mm_6h' else round(thresh * 3.0, 1),
+                'mm_1h_min': thresh if unit_mode == 'mm_1h' else None,
             },
         })
 
     features.extend(_wind_arrow_features(u_grid, v_grid, lats_desc, lons_asc, rain_grid))
-    if peak_point and float(peak_point.get('mm_6h') or 0.0) >= 2.5:
-        mm_val = float(peak_point['mm_6h'])
-        features.extend(_build_peak_district_features(peak_districts or [peak_point.get('district')], mm_val))
+    pk_val = float(peak_point.get('val_mm', peak_point.get('mm_6h', 0.0)) or 0.0) if peak_point else 0.0
+    if peak_point and pk_val >= cutoff:
+        features.extend(_build_peak_district_features(peak_districts or [peak_point.get('district')], pk_val, unit_mode=unit_mode))
+        unit_lbl = 'mm/h' if unit_mode == 'mm_1h' else 'mm'
         features.append({
             'type': 'Feature',
             'geometry': {
@@ -434,9 +543,9 @@ def _build_frame_geojson(rain_grid, u_grid, v_grid, lats_desc, lons_asc, smooth_
             },
             'properties': {
                 'kind': 'peak',
-                'label': f"{mm_val:.1f} mm",
+                'label': f"{pk_val:.1f} {unit_lbl}",
                 'district': str(peak_point.get('district') or ''),
-                'color': _peak_tier_color(mm_val),
+                'color': _peak_tier_color(pk_val, unit_mode=unit_mode),
             },
         })
     return {'type': 'FeatureCollection', 'features': features}
@@ -758,12 +867,37 @@ def fetch_ecmwf_aifs_ens_snapshot():
         'p90': [[[round(float(v), 2) for v in row] for row in fr['p90']] for fr in interp_frames[:5]],
     }
 
+    # Full compact 6h-aligned grids for multi-model blending (Combined WeatherNext 3 + ECMWF AIFS).
+    def _pack_grid(arr, nd=2):
+        return [[round(float(v), nd) for v in row] for row in arr]
+
+    blend_grids = {
+        'lats': [round(float(x), 3) for x in lats],
+        'lons': [round(float(x), 3) for x in lons],
+        'steps': [
+            {
+                'valid_utc': fr['valid_utc'].isoformat(),
+                'p10': _pack_grid(fr['p10'], 2),
+                'p50': _pack_grid(fr['p50'], 2),
+                'p90': _pack_grid(fr['p90'], 2),
+                'mean': _pack_grid(fr['mean'], 2),
+                'agree_mod': _pack_grid(fr['agree_mod'], 3),
+                'agree_heavy': _pack_grid(fr['agree_heavy'], 3),
+                'u': _pack_grid(fr['u'], 2),
+                'v': _pack_grid(fr['v'], 2),
+            }
+            for fr in interp_frames
+        ],
+    }
+
     return {
         'schema_version': CACHE_SCHEMA_VERSION,
         'provider': 'ecmwf_aifs_ens',
+        'unit_mode': 'mm_6h',
         'model_name': f'ECMWF AIFS ENS ({n_members}-member AI Ensemble)',
         'resolution': '0.25° (~25 km smoothed · 6h runs)',
-        'source_note': 'Free open data via dynamical.org (CC BY 4.0) · Ready for WeatherNext 3 drop-in',
+        'source_badge': 'Free open data · dynamical.org',
+        'source_note': 'Free open data via dynamical.org (CC BY 4.0)',
         'init_time_utc': init_utc.isoformat(),
         'init_time_myt': init_utc.astimezone(MYT).strftime('%d %b %Y, %H:%M MYT'),
         'fetched_at_utc': now_utc.isoformat(),
@@ -771,6 +905,778 @@ def fetch_ecmwf_aifs_ens_snapshot():
         'ensemble_members': n_members,
         'timeline': timeline,
         'short_grids': short_grids,
+        'blend_grids': blend_grids,
+        'frames': {
+            'p50': frames_p50,
+            'p90': frames_p90,
+        },
+    }
+
+
+def _make_gcs_zarr_store(bucket, prefix):
+    """Build a lightweight Windows-safe Zarr v3 Store backed directly by google-cloud-storage Range reads."""
+    from zarr.abc.store import Store, RangeByteRequest, OffsetByteRequest, SuffixByteRequest
+
+    class _SyncGCSZarrStore(Store):
+        supports_writes = False
+        supports_deletes = False
+        supports_listing = False
+
+        def __init__(self, bkt, pref):
+            super().__init__(read_only=True)
+            self._bucket = bkt
+            self._prefix = pref.strip('/')
+
+        def __eq__(self, other):
+            return isinstance(other, _SyncGCSZarrStore) and self._bucket.name == other._bucket.name and self._prefix == other._prefix
+
+        def _blob_name(self, key):
+            k = key.lstrip('/')
+            return f'{self._prefix}/{k}' if self._prefix else k
+
+        def _fetch_sync(self, key, byte_range):
+            blob = self._bucket.blob(self._blob_name(key))
+            try:
+                if byte_range is None:
+                    return blob.download_as_bytes()
+                if isinstance(byte_range, RangeByteRequest):
+                    return blob.download_as_bytes(start=byte_range.start, end=byte_range.end - 1)
+                if isinstance(byte_range, OffsetByteRequest):
+                    return blob.download_as_bytes(start=byte_range.offset)
+                if isinstance(byte_range, SuffixByteRequest):
+                    blob.reload()
+                    sz = blob.size or 0
+                    start = max(0, sz - byte_range.suffix)
+                    return blob.download_as_bytes(start=start, end=max(0, sz - 1))
+                return blob.download_as_bytes()
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 404 or '404' in str(exc):
+                    return None
+                raise
+
+        async def get(self, key, prototype, byte_range=None):
+            raw = await asyncio.to_thread(self._fetch_sync, key, byte_range)
+            if raw is None:
+                return None
+            return prototype.buffer.from_bytes(raw)
+
+        async def get_partial_values(self, prototype, key_ranges):
+            return await asyncio.gather(*(self.get(k, prototype, r) for k, r in key_ranges))
+
+        async def exists(self, key):
+            return await asyncio.to_thread(self._bucket.blob(self._blob_name(key)).exists)
+
+        async def set(self, key, value):
+            raise NotImplementedError
+
+        async def delete(self, key):
+            raise NotImplementedError
+
+        async def list(self):
+            if False:
+                yield ''
+
+        async def list_prefix(self, pref):
+            if False:
+                yield ''
+
+        async def list_dir(self, pref):
+            if False:
+                yield ''
+
+    return _SyncGCSZarrStore(bucket, prefix)
+
+
+def fetch_weathernext3_snapshot():
+    """Fetch the latest Google DeepMind WeatherNext 3 (0.1° hourly, 64-member FGN) slice for Selangor from GCS Zarr v3."""
+    from google.cloud import storage
+    import zarr.api.asynchronous as zarr_async
+    from weathernext_login import load_credentials
+
+    creds = load_credentials(allow_interactive=False)
+    if creds is None:
+        raise RuntimeError('WeatherNext 3 credentials not configured (run: py services/weathernext_login.py).')
+
+    now_utc = utc_now()
+    epoch_2024 = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    var_names = (
+        'total_precipitation_1hr_p10',
+        'total_precipitation_1hr_p25',
+        'total_precipitation_1hr_p50',
+        'total_precipitation_1hr_p75',
+        'total_precipitation_1hr_p90',
+        'total_precipitation_1hr_mean',
+        'u_component_of_wind_10m_mean',
+        'v_component_of_wind_10m_mean',
+    )
+
+    async def _fetch_all_async():
+        client = storage.Client(credentials=creds, project=None)
+        bucket = client.bucket(WN3_STATS_BUCKET)
+        store = _make_gcs_zarr_store(bucket, WN3_STATS_PREFIX)
+        root = await zarr_async.open_group(store, mode='r', use_consolidated=True)
+        g = await root.getitem('res_0p1')
+
+        is_proc_arr = await g.getitem('is_processed')
+        init_arr = await g.getitem('init_time')
+        lat_arr = await g.getitem('lat')
+        lon_arr = await g.getitem('lon')
+
+        approx_idx = max(0, int((now_utc - epoch_2024).total_seconds() // 3600))
+        total_inits = int(is_proc_arr.shape[0])
+        lo_scan = max(0, min(total_inits - 1, approx_idx - 72))
+        hi_scan = min(total_inits, approx_idx + 12)
+
+        win_proc, lats_all, lons_all = await asyncio.gather(
+            is_proc_arr.getitem(slice(lo_scan, hi_scan)),
+            lat_arr.getitem(slice(None)),
+            lon_arr.getitem(slice(None)),
+        )
+        hits = np.flatnonzero(np.asarray(win_proc))
+        if len(hits) == 0:
+            full_proc = await is_proc_arr.getitem(slice(None))
+            full_hits = np.flatnonzero(np.asarray(full_proc))
+            if len(full_hits) == 0:
+                raise RuntimeError('No processed WeatherNext 3 initializations found in GCS store.')
+            latest_idx = int(full_hits[-1])
+        else:
+            latest_idx = int(lo_scan + hits[-1])
+
+        init_hours = int(np.asarray(await init_arr.getitem(latest_idx)).item())
+        lats_all = np.asarray(lats_all, dtype=np.float64)
+        lons_all = np.asarray(lons_all, dtype=np.float64)
+        lat_idx = np.flatnonzero((lats_all >= 2.0) & (lats_all <= 4.35))
+        lon_idx = np.flatnonzero((lons_all >= 100.0) & (lons_all <= 102.85))
+        la0, la1 = int(lat_idx[0]), int(lat_idx[-1]) + 1
+        lo0, lo1 = int(lon_idx[0]), int(lon_idx[-1]) + 1
+
+        async def _get_var(vn):
+            arr_obj = await g.getitem(vn)
+            raw = await arr_obj.getitem((latest_idx, slice(0, 48), slice(la0, la1), slice(lo0, lo1)))
+            return vn, np.nan_to_num(np.asarray(raw, dtype=np.float32), nan=0.0)
+
+        results = await asyncio.gather(*(_get_var(vn) for vn in var_names))
+        return init_hours, lats_all[la0:la1], lons_all[lo0:lo1], dict(results)
+
+    init_hours, lats_raw, lons, fetched = asyncio.run(_fetch_all_async())
+    init_utc = epoch_2024 + timedelta(hours=init_hours)
+    flip_lat = bool(lats_raw[0] < lats_raw[-1])
+    lats = lats_raw[::-1] if flip_lat else lats_raw
+    if flip_lat:
+        for vn in list(fetched.keys()):
+            fetched[vn] = fetched[vn][:, ::-1, :]
+
+    p10_all = np.maximum(0.0, fetched['total_precipitation_1hr_p10'] * 1000.0)
+    p25_all = np.maximum(0.0, fetched['total_precipitation_1hr_p25'] * 1000.0)
+    p50_all = np.maximum(0.0, fetched['total_precipitation_1hr_p50'] * 1000.0)
+    p75_all = np.maximum(0.0, fetched['total_precipitation_1hr_p75'] * 1000.0)
+    p90_all = np.maximum(0.0, fetched['total_precipitation_1hr_p90'] * 1000.0)
+    mean_all = np.maximum(0.0, fetched['total_precipitation_1hr_mean'] * 1000.0)
+    u_all = fetched['u_component_of_wind_10m_mean']
+    v_all = fetched['v_component_of_wind_10m_mean']
+
+    # Rolling 6-hour sum grids for FloodForecaster compatibility (sum of current + next 5 hours).
+    n_leads = p50_all.shape[0]
+    p50_6h_all = np.zeros_like(p50_all)
+    p90_6h_all = np.zeros_like(p90_all)
+    for i in range(n_leads):
+        hi = min(n_leads, i + 6)
+        p50_6h_all[i] = np.sum(p50_all[i:hi], axis=0)
+        p90_6h_all[i] = np.sum(p90_all[i:hi], axis=0)
+
+    # Keep hourly steps from ~45 min ago through all remaining leads (up to 48h).
+    kept_idxs = []
+    for i in range(n_leads):
+        valid_utc = init_utc + timedelta(hours=i + 1)
+        if (valid_utc - now_utc).total_seconds() >= -2700.0:
+            kept_idxs.append(i)
+    if not kept_idxs:
+        kept_idxs = list(range(max(0, n_leads - 24), n_leads))
+
+    # Build exact 11-district polygon masks on the upsampled 0.1° -> 0.05° (factor=2, ~5 km) smooth radar grid.
+    factor = 2
+    sh = (len(lats) - 1) * factor + 1
+    sw = (len(lons) - 1) * factor + 1
+    smooth_lats = np.linspace(float(lats[0]), float(lats[-1]), sh)
+    smooth_lons = np.linspace(float(lons[0]), float(lons[-1]), sw)
+    district_masks, _ = _build_selangor_district_masks(smooth_lats, smooth_lons)
+
+    def _short_dname(n):
+        return 'Petaling' if n == 'Shah Alam / Petaling' else ('KL' if n == 'Kuala Lumpur' else n)
+
+    def _format_peak_group(names):
+        if len(names) == 1:
+            return names[0]
+        short = [_short_dname(n) for n in names[:3]]
+        return f'{short[0]} & {short[1]}' if len(short) == 2 else f'{short[0]}, {short[1]} & {short[2]}'
+
+    timeline = []
+    frames_p50 = []
+    frames_p90 = []
+    short_p50_6h = []
+    short_p90_6h = []
+
+    for step_idx, raw_i in enumerate(kept_idxs):
+        valid_utc = init_utc + timedelta(hours=raw_i + 1)
+        valid_myt = valid_utc.astimezone(MYT)
+        rel_h = max(0, int(round((valid_utc - now_utc).total_seconds() / 3600.0)))
+        rel_tag = 'Now' if rel_h <= 0 else f'+{rel_h}h'
+
+        q10, q25, q50, q75, q90, qmean = p10_all[raw_i], p25_all[raw_i], p50_all[raw_i], p75_all[raw_i], p90_all[raw_i], mean_all[raw_i]
+        ag_m = _prob_exceed_from_quantiles(q10, q25, q50, q75, q90, threshold=1.0)
+        ag_h = _prob_exceed_from_quantiles(q10, q25, q50, q75, q90, threshold=5.0)
+
+        sm_p10 = _upsample_bilinear(q10, factor=factor)
+        sm_p50 = _upsample_bilinear(q50, factor=factor)
+        sm_p90 = _upsample_bilinear(q90, factor=factor)
+        sm_mean = _upsample_bilinear(qmean, factor=factor)
+        sm_ag_m = _upsample_bilinear(ag_m, factor=factor)
+        sm_ag_h = _upsample_bilinear(ag_h, factor=factor)
+
+        district_stats = []
+        for dname, dlon, dlat in DISTRICT_POINTS:
+            dmask = district_masks.get(dname)
+            c_p50 = _bilinear_sample(sm_p50, smooth_lats, smooth_lons, dlat, dlon)
+            c_p90 = _bilinear_sample(sm_p90, smooth_lats, smooth_lons, dlat, dlon)
+            c_p10 = _bilinear_sample(sm_p10, smooth_lats, smooth_lons, dlat, dlon)
+            c_mean = _bilinear_sample(sm_mean, smooth_lats, smooth_lons, dlat, dlon)
+            c_ag_m = _bilinear_sample(sm_ag_m, smooth_lats, smooth_lons, dlat, dlon)
+            c_ag_h = _bilinear_sample(sm_ag_h, smooth_lats, smooth_lons, dlat, dlon)
+            lon_p50, lat_p50 = dlon, dlat
+            lon_p90, lat_p90 = dlon, dlat
+            if dmask is not None and dmask.any():
+                rs, cs = np.where(dmask)
+                vp50 = sm_p50[rs, cs]
+                vp90 = sm_p90[rs, cs]
+                i50 = int(np.argmax(vp50))
+                i90 = int(np.argmax(vp90))
+                if float(vp50[i50]) >= c_p50:
+                    d_p50 = float(vp50[i50])
+                    lon_p50 = round(float(smooth_lons[cs[i50]]), 4)
+                    lat_p50 = round(float(smooth_lats[rs[i50]]), 4)
+                else:
+                    d_p50 = c_p50
+                if float(vp90[i90]) >= c_p90:
+                    d_p90 = float(vp90[i90])
+                    lon_p90 = round(float(smooth_lons[cs[i90]]), 4)
+                    lat_p90 = round(float(smooth_lats[rs[i90]]), 4)
+                else:
+                    d_p90 = c_p90
+                d_p10 = max(c_p10, float(np.max(sm_p10[rs, cs])))
+                d_mean = max(c_mean, float(np.max(sm_mean[rs, cs])))
+                d_ag_m = max(c_ag_m, float(np.max(sm_ag_m[rs, cs])))
+                d_ag_h = max(c_ag_h, float(np.max(sm_ag_h[rs, cs])))
+            else:
+                d_p50, d_p90, d_p10, d_mean, d_ag_m, d_ag_h = c_p50, c_p90, c_p10, c_mean, c_ag_m, c_ag_h
+
+            d_p50_6h = _bilinear_sample(p50_6h_all[raw_i], lats, lons, lat_p50, lon_p50)
+            d_p90_6h = _bilinear_sample(p90_6h_all[raw_i], lats, lons, lat_p90, lon_p90)
+            district_stats.append({
+                'district': dname,
+                'lon': lon_p50,
+                'lat': lat_p50,
+                'lon_p90': lon_p90,
+                'lat_p90': lat_p90,
+                'p10_mm_1h': round(d_p10, 1),
+                'p50_mm_1h': round(d_p50, 1),
+                'p90_mm_1h': round(d_p90, 1),
+                'mean_mm_1h': round(d_mean, 1),
+                'p10_mm_6h': round(d_p10 * 3.0, 1),
+                'p50_mm_6h': round(d_p50_6h, 1),
+                'p90_mm_6h': round(d_p90_6h, 1),
+                'mean_mm_6h': round(d_mean * 3.0, 1),
+                'p50_est_1h': _est_peak_1h_from_10km(d_p50),
+                'p90_est_1h': _est_peak_1h_from_10km(d_p90),
+                'agree_mod_pct': int(round(d_ag_m * 100.0)),
+                'agree_heavy_pct': int(round(d_ag_h * 100.0)),
+            })
+
+        peak_p50_raw = max(district_stats, key=lambda x: (x['p50_mm_1h'], x['p90_mm_1h']))
+        peak_p90_raw = max(district_stats, key=lambda x: (x['p90_mm_1h'], x['p50_mm_1h']))
+        tied_p50 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p50_mm_1h'], x['p90_mm_1h']), reverse=True)
+            if peak_p50_raw['p50_mm_1h'] - d['p50_mm_1h'] <= 0.1
+        ][:3]
+        tied_p90 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p90_mm_1h'], x['p50_mm_1h']), reverse=True)
+            if peak_p90_raw['p90_mm_1h'] - d['p90_mm_1h'] <= 0.1
+        ][:3]
+        peak_p50_d = {
+            **peak_p50_raw,
+            'district': _format_peak_group(tied_p50),
+            'districts': tied_p50,
+            'lon': peak_p50_raw['lon'],
+            'lat': peak_p50_raw['lat'],
+        }
+        peak_p90_d = {
+            **peak_p90_raw,
+            'district': _format_peak_group(tied_p90),
+            'districts': tied_p90,
+            'lon': peak_p90_raw['lon_p90'],
+            'lat': peak_p90_raw['lat_p90'],
+        }
+
+        sel_p10_1h = max(d['p10_mm_1h'] for d in district_stats)
+        sel_p50_1h = peak_p50_d['p50_mm_1h']
+        sel_p90_1h = peak_p90_d['p90_mm_1h']
+        sel_mean_1h = max(d['mean_mm_1h'] for d in district_stats)
+        sel_p50_6h = max(d['p50_mm_6h'] for d in district_stats)
+        sel_p90_6h = max(d['p90_mm_6h'] for d in district_stats)
+
+        timeline.append({
+            'index': step_idx,
+            'rel_hours': rel_h,
+            'rel_label': rel_tag,
+            'valid_myt': valid_myt.strftime('%a %d %b, %H:%M MYT'),
+            'short_time': valid_myt.strftime('%H:%M'),
+            'interpolated': False,
+            'selangor_p10_mm_1h': round(sel_p10_1h, 1),
+            'selangor_p50_mm_1h': round(sel_p50_1h, 1),
+            'selangor_p90_mm_1h': round(sel_p90_1h, 1),
+            'selangor_mean_mm_1h': round(sel_mean_1h, 1),
+            'selangor_p10_mm_6h': round(sel_p10_1h * 3.0, 1),
+            'selangor_p50_mm_6h': round(sel_p50_6h, 1),
+            'selangor_p90_mm_6h': round(sel_p90_6h, 1),
+            'selangor_mean_mm_6h': round(sel_mean_1h * 3.0, 1),
+            'p50_est_1h': _est_peak_1h_from_10km(sel_p50_1h),
+            'p90_est_1h': _est_peak_1h_from_10km(sel_p90_1h),
+            'p50_est_1h_range': _est_peak_1h_range_from_10km(sel_p50_1h),
+            'p90_est_1h_range': _est_peak_1h_range_from_10km(sel_p90_1h),
+            'p50_category': _jps_storm_category_1h(sel_p50_1h),
+            'p90_category': _jps_storm_category_1h(sel_p90_1h),
+            'agree_mod_pct': peak_p50_d['agree_mod_pct'],
+            'agree_heavy_pct': peak_p90_d['agree_heavy_pct'],
+            'peak_p50': peak_p50_d,
+            'peak_p90': peak_p90_d,
+            'all_districts': district_stats,
+            'top_districts': sorted(district_stats, key=lambda x: x['p90_mm_1h'], reverse=True)[:5],
+        })
+
+        frames_p50.append(_build_frame_geojson(
+            q50, u_all[raw_i], v_all[raw_i], lats, lons,
+            smooth_rain=sm_p50,
+            peak_point={'lon': peak_p50_d['lon'], 'lat': peak_p50_d['lat'], 'val_mm': sel_p50_1h, 'district': peak_p50_d['district']},
+            peak_districts=tied_p50,
+            unit_mode='mm_1h',
+            factor=factor,
+        ))
+        frames_p90.append(_build_frame_geojson(
+            q90, u_all[raw_i], v_all[raw_i], lats, lons,
+            smooth_rain=sm_p90,
+            peak_point={'lon': peak_p90_d['lon'], 'lat': peak_p90_d['lat'], 'val_mm': sel_p90_1h, 'district': peak_p90_d['district']},
+            peak_districts=tied_p90,
+            unit_mode='mm_1h',
+            factor=factor,
+        ))
+
+        if step_idx < 10:
+            short_p50_6h.append([[round(float(v), 2) for v in row] for row in p50_6h_all[raw_i]])
+            short_p90_6h.append([[round(float(v), 2) for v in row] for row in p90_6h_all[raw_i]])
+
+    short_grids = {
+        'lats': [round(float(x), 3) for x in lats],
+        'lons': [round(float(x), 3) for x in lons],
+        'p50': short_p50_6h,
+        'p90': short_p90_6h,
+    }
+
+    # Build trailing 6-hour accumulated grids aligned to 3-hour UTC boundaries (00, 03, 06, ...)
+    # so Combined (WeatherNext 3 + ECMWF AIFS) compares the exact same 6h time window [T-6h, T].
+    # Uses exact linearity of mean_6h = sum(mean_1h) and variance-propagated 6h quantiles (rho=0.55
+    # hourly temporal correlation, factor ~0.65) so 6h p50/p90 stay physically calibrated.
+    def _pack_wn3(arr, nd=2):
+        return [[round(float(v), nd) for v in row] for row in arr]
+
+    blend_steps = []
+    for raw_i in kept_idxs:
+        valid_utc = init_utc + timedelta(hours=raw_i + 1)
+        if valid_utc.hour % 3 != 0:
+            continue
+        lo_i = max(0, raw_i - 5)
+        win_len = raw_i - lo_i + 1
+        scale = 6.0 / float(win_len) if win_len < 6 else 1.0
+        s_mean = np.sum(mean_all[lo_i:raw_i + 1], axis=0) * scale
+        s_p10 = np.sum(p10_all[lo_i:raw_i + 1], axis=0) * scale
+        s_p25 = np.sum(p25_all[lo_i:raw_i + 1], axis=0) * scale
+        s_p50 = np.sum(p50_all[lo_i:raw_i + 1], axis=0) * scale
+        s_p75 = np.sum(p75_all[lo_i:raw_i + 1], axis=0) * scale
+        s_p90 = np.sum(p90_all[lo_i:raw_i + 1], axis=0) * scale
+
+        # Variance-propagated 6h quantiles around exact 6h mean (prevents zero-median bias & 6x p90 inflation).
+        q50_6h = np.minimum(s_mean, np.maximum(s_p50, 0.72 * s_mean))
+        q10_6h = np.maximum(0.0, np.minimum(q50_6h, s_mean - 0.65 * np.maximum(0.0, s_mean - s_p10)))
+        q25_6h = np.maximum(q10_6h, np.minimum(q50_6h, s_mean - 0.65 * np.maximum(0.0, s_mean - s_p25)))
+        q75_6h = np.maximum(q50_6h, s_mean + 0.65 * np.maximum(0.0, s_p75 - s_mean))
+        q90_6h = np.maximum(q75_6h, s_mean + 0.65 * np.maximum(0.0, s_p90 - s_mean))
+
+        ag_m_6h = _prob_exceed_from_quantiles(q10_6h, q25_6h, q50_6h, q75_6h, q90_6h, threshold=5.0)
+        ag_h_6h = _prob_exceed_from_quantiles(q10_6h, q25_6h, q50_6h, q75_6h, q90_6h, threshold=15.0)
+        u_6h = np.mean(u_all[lo_i:raw_i + 1], axis=0)
+        v_6h = np.mean(v_all[lo_i:raw_i + 1], axis=0)
+
+        blend_steps.append({
+            'valid_utc': valid_utc.isoformat(),
+            'p10': _pack_wn3(q10_6h, 2),
+            'p50': _pack_wn3(q50_6h, 2),
+            'p90': _pack_wn3(q90_6h, 2),
+            'mean': _pack_wn3(s_mean, 2),
+            'agree_mod': _pack_wn3(ag_m_6h, 3),
+            'agree_heavy': _pack_wn3(ag_h_6h, 3),
+            'u': _pack_wn3(u_6h, 2),
+            'v': _pack_wn3(v_6h, 2),
+        })
+
+    blend_grids = {
+        'lats': [round(float(x), 3) for x in lats],
+        'lons': [round(float(x), 3) for x in lons],
+        'steps': blend_steps,
+    }
+
+    return {
+        'schema_version': CACHE_SCHEMA_VERSION,
+        'provider': 'weathernext3',
+        'unit_mode': 'mm_1h',
+        'model_name': 'Google WeatherNext 3 (64-member FGN)',
+        'resolution': '0.1° (~10 km · hourly runs)',
+        'source_badge': 'Google DeepMind · GCS Zarr',
+        'source_note': 'Google DeepMind WeatherNext 3 experimental real-time dataset (GCS Zarr v3)',
+        'init_time_utc': init_utc.isoformat(),
+        'init_time_myt': init_utc.astimezone(MYT).strftime('%d %b %Y, %H:%M MYT'),
+        'fetched_at_utc': now_utc.isoformat(),
+        'fetched_at_myt': now_utc.astimezone(MYT).strftime('%d %b %Y, %H:%M MYT'),
+        'ensemble_members': 64,
+        'timeline': timeline,
+        'short_grids': short_grids,
+        'blend_grids': blend_grids,
+        'frames': {
+            'p50': frames_p50,
+            'p90': frames_p90,
+        },
+    }
+
+
+def _weathernext3_configured():
+    try:
+        from weathernext_login import load_credentials
+        return load_credentials(allow_interactive=False) is not None
+    except Exception:
+        return False
+
+
+def _classify_model_agreement(wn3_mm6, aifs_mm6):
+    """Compare Selangor peak 6h rainfall between WeatherNext 3 and ECMWF AIFS ENS."""
+    w = float(wn3_mm6 or 0.0)
+    a = float(aifs_mm6 or 0.0)
+    hi = max(w, a)
+    lo = min(w, a)
+    diff = w - a
+    abs_diff = abs(diff)
+    if hi < 2.5:
+        return 'agree_dry', 'Both models agree · Dry / Trace'
+    if lo >= 2.5 and abs_diff <= max(4.0, 0.45 * hi):
+        return 'agree_rain', 'Both models agree · Rain'
+    if diff > 0:
+        return 'split_wn3', 'Models split · WeatherNext 3 wetter'
+    return 'split_aifs', 'Models split · ECMWF AIFS wetter'
+
+
+def _short_init_hhmm(iso_str):
+    try:
+        dt = datetime.fromisoformat(str(iso_str)).astimezone(MYT)
+        return dt.strftime('%d %b %H:%M')
+    except Exception:
+        return '—'
+
+
+def build_combined_snapshot(wn3_snap, aifs_snap):
+    """Build a 115-member Combined Multi-Model Ensemble (WeatherNext 3 + ECMWF AIFS ENS) on a common 6h basis.
+
+    Aligns both models onto matching 3-hour UTC timestamps [T-6h, T] and WeatherNext 3's 0.1° (~10 km) grid
+    (upsampled to 0.05° smooth contours), applying horizon-aware weights (65/35 for 0-24h, 50/50 for >24h)
+    and computing inter-model agreement at every forecast step. Zero extra network calls required.
+    """
+    if not wn3_snap or not aifs_snap:
+        return None
+    w_bg = wn3_snap.get('blend_grids') or {}
+    a_bg = aifs_snap.get('blend_grids') or {}
+    w_steps = w_bg.get('steps') or []
+    a_steps = a_bg.get('steps') or []
+    if not w_steps or not a_steps:
+        return None
+
+    w_lats = np.asarray(w_bg['lats'], dtype=np.float64)
+    w_lons = np.asarray(w_bg['lons'], dtype=np.float64)
+    a_lats = np.asarray(a_bg['lats'], dtype=np.float64)
+    a_lons = np.asarray(a_bg['lons'], dtype=np.float64)
+
+    def _hour_key(iso_s):
+        return int(round(datetime.fromisoformat(iso_s).timestamp() / 3600.0))
+
+    a_by_hr = {_hour_key(st['valid_utc']): st for st in a_steps}
+    now_utc = utc_now()
+
+    matched_pairs = []
+    for ws in w_steps:
+        hk = _hour_key(ws['valid_utc'])
+        ast = a_by_hr.get(hk) or a_by_hr.get(hk - 1) or a_by_hr.get(hk + 1)
+        if ast is None:
+            continue
+        valid_utc = datetime.fromisoformat(ws['valid_utc'])
+        if (valid_utc - now_utc).total_seconds() < -5400.0:
+            continue
+        matched_pairs.append((valid_utc, ws, ast))
+    matched_pairs = matched_pairs[:16]
+    if not matched_pairs:
+        return None
+
+    factor = 2
+    sh = (len(w_lats) - 1) * factor + 1
+    sw = (len(w_lons) - 1) * factor + 1
+    smooth_lats = np.linspace(float(w_lats[0]), float(w_lats[-1]), sh)
+    smooth_lons = np.linspace(float(w_lons[0]), float(w_lons[-1]), sw)
+    district_masks, sel_exact_mask = _build_selangor_district_masks(smooth_lats, smooth_lons)
+
+    wn3_m = int(wn3_snap.get('ensemble_members') or 64)
+    aifs_m = int(aifs_snap.get('ensemble_members') or 51)
+    total_m = wn3_m + aifs_m
+
+    def _short_dname(n):
+        return 'Petaling' if n == 'Shah Alam / Petaling' else ('KL' if n == 'Kuala Lumpur' else n)
+
+    def _format_peak_group(names):
+        if len(names) == 1:
+            return names[0]
+        short = [_short_dname(n) for n in names[:3]]
+        return f'{short[0]} & {short[1]}' if len(short) == 2 else f'{short[0]}, {short[1]} & {short[2]}'
+
+    timeline = []
+    frames_p50 = []
+    frames_p90 = []
+    short_p50 = []
+    short_p90 = []
+
+    for step_idx, (valid_utc, ws, ast) in enumerate(matched_pairs):
+        valid_myt = valid_utc.astimezone(MYT)
+        rel_h = max(0, int(round((valid_utc - now_utc).total_seconds() / 3600.0)))
+        rel_tag = 'Now' if rel_h <= 1 else f'+{rel_h}h'
+        w_wn3 = 0.65 if rel_h <= 24 else 0.50
+        w_aifs = 1.0 - w_wn3
+
+        w_p10 = np.asarray(ws['p10'], dtype=np.float32)
+        w_p50 = np.asarray(ws['p50'], dtype=np.float32)
+        w_p90 = np.asarray(ws['p90'], dtype=np.float32)
+        w_mean = np.asarray(ws['mean'], dtype=np.float32)
+        w_ag_m = np.asarray(ws['agree_mod'], dtype=np.float32)
+        w_ag_h = np.asarray(ws['agree_heavy'], dtype=np.float32)
+        w_u = np.asarray(ws['u'], dtype=np.float32)
+        w_v = np.asarray(ws['v'], dtype=np.float32)
+
+        a_p10 = _regrid_bilinear(np.asarray(ast['p10'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_p50 = _regrid_bilinear(np.asarray(ast['p50'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_p90 = _regrid_bilinear(np.asarray(ast['p90'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_mean = _regrid_bilinear(np.asarray(ast['mean'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_ag_m = _regrid_bilinear(np.asarray(ast['agree_mod'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_ag_h = _regrid_bilinear(np.asarray(ast['agree_heavy'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_u = _regrid_bilinear(np.asarray(ast['u'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+        a_v = _regrid_bilinear(np.asarray(ast['v'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
+
+        c_p10 = w_wn3 * w_p10 + w_aifs * a_p10
+        c_p50 = w_wn3 * w_p50 + w_aifs * a_p50
+        c_p90 = w_wn3 * w_p90 + w_aifs * a_p90
+        c_mean = w_wn3 * w_mean + w_aifs * a_mean
+        c_ag_m = (wn3_m * w_ag_m + aifs_m * a_ag_m) / float(total_m)
+        c_ag_h = (wn3_m * w_ag_h + aifs_m * a_ag_h) / float(total_m)
+        c_u = w_wn3 * w_u + w_aifs * a_u
+        c_v = w_wn3 * w_v + w_aifs * a_v
+
+        sm_p10 = _upsample_bilinear(c_p10, factor=factor)
+        sm_p50 = _upsample_bilinear(c_p50, factor=factor)
+        sm_p90 = _upsample_bilinear(c_p90, factor=factor)
+        sm_mean = _upsample_bilinear(c_mean, factor=factor)
+        sm_ag_m = _upsample_bilinear(c_ag_m, factor=factor)
+        sm_ag_h = _upsample_bilinear(c_ag_h, factor=factor)
+
+        # Individual-model Selangor peaks on the exact same Selangor mask for honest side-by-side comparison.
+        sm_w50 = _upsample_bilinear(w_p50, factor=factor)
+        sm_a50 = _upsample_bilinear(a_p50, factor=factor)
+        sm_w90 = _upsample_bilinear(w_p90, factor=factor)
+        sm_a90 = _upsample_bilinear(a_p90, factor=factor)
+        if sel_exact_mask.any():
+            wn3_sel_p50 = float(np.max(sm_w50[sel_exact_mask]))
+            aifs_sel_p50 = float(np.max(sm_a50[sel_exact_mask]))
+            wn3_sel_p90 = float(np.max(sm_w90[sel_exact_mask]))
+            aifs_sel_p90 = float(np.max(sm_a90[sel_exact_mask]))
+        else:
+            wn3_sel_p50 = float(np.max(sm_w50))
+            aifs_sel_p50 = float(np.max(sm_a50))
+            wn3_sel_p90 = float(np.max(sm_w90))
+            aifs_sel_p90 = float(np.max(sm_a90))
+
+        p50_ag_st, p50_ag_lbl = _classify_model_agreement(wn3_sel_p50, aifs_sel_p50)
+        p90_ag_st, p90_ag_lbl = _classify_model_agreement(wn3_sel_p90, aifs_sel_p90)
+
+        district_stats = []
+        for dname, dlon, dlat in DISTRICT_POINTS:
+            dmask = district_masks.get(dname)
+            cp50 = _bilinear_sample(sm_p50, smooth_lats, smooth_lons, dlat, dlon)
+            cp90 = _bilinear_sample(sm_p90, smooth_lats, smooth_lons, dlat, dlon)
+            cp10 = _bilinear_sample(sm_p10, smooth_lats, smooth_lons, dlat, dlon)
+            cmean = _bilinear_sample(sm_mean, smooth_lats, smooth_lons, dlat, dlon)
+            cag_m = _bilinear_sample(sm_ag_m, smooth_lats, smooth_lons, dlat, dlon)
+            cag_h = _bilinear_sample(sm_ag_h, smooth_lats, smooth_lons, dlat, dlon)
+            lon_p50, lat_p50 = dlon, dlat
+            lon_p90, lat_p90 = dlon, dlat
+            if dmask is not None and dmask.any():
+                rs, cs = np.where(dmask)
+                vp50 = sm_p50[rs, cs]
+                vp90 = sm_p90[rs, cs]
+                i50 = int(np.argmax(vp50))
+                i90 = int(np.argmax(vp90))
+                if float(vp50[i50]) >= cp50:
+                    d_p50 = float(vp50[i50])
+                    lon_p50 = round(float(smooth_lons[cs[i50]]), 4)
+                    lat_p50 = round(float(smooth_lats[rs[i50]]), 4)
+                else:
+                    d_p50 = cp50
+                if float(vp90[i90]) >= cp90:
+                    d_p90 = float(vp90[i90])
+                    lon_p90 = round(float(smooth_lons[cs[i90]]), 4)
+                    lat_p90 = round(float(smooth_lats[rs[i90]]), 4)
+                else:
+                    d_p90 = cp90
+                d_p10 = max(cp10, float(np.max(sm_p10[rs, cs])))
+                d_mean = max(cmean, float(np.max(sm_mean[rs, cs])))
+                d_ag_m = max(cag_m, float(np.max(sm_ag_m[rs, cs])))
+                d_ag_h = max(cag_h, float(np.max(sm_ag_h[rs, cs])))
+            else:
+                d_p50, d_p90, d_p10, d_mean, d_ag_m, d_ag_h = cp50, cp90, cp10, cmean, cag_m, cag_h
+
+            district_stats.append({
+                'district': dname,
+                'lon': lon_p50,
+                'lat': lat_p50,
+                'lon_p90': lon_p90,
+                'lat_p90': lat_p90,
+                'p10_mm_6h': round(d_p10, 1),
+                'p50_mm_6h': round(d_p50, 1),
+                'p90_mm_6h': round(d_p90, 1),
+                'mean_mm_6h': round(d_mean, 1),
+                'p50_est_1h': _est_peak_1h_from_6h(d_p50),
+                'p90_est_1h': _est_peak_1h_from_6h(d_p90),
+                'agree_mod_pct': int(round(d_ag_m * 100.0)),
+                'agree_heavy_pct': int(round(d_ag_h * 100.0)),
+            })
+
+        peak_p50_raw = max(district_stats, key=lambda x: (x['p50_mm_6h'], x['p90_mm_6h']))
+        peak_p90_raw = max(district_stats, key=lambda x: (x['p90_mm_6h'], x['p50_mm_6h']))
+        tied_p50 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p50_mm_6h'], x['p90_mm_6h']), reverse=True)
+            if peak_p50_raw['p50_mm_6h'] - d['p50_mm_6h'] <= 0.1
+        ][:3]
+        tied_p90 = [
+            d['district'] for d in sorted(district_stats, key=lambda x: (x['p90_mm_6h'], x['p50_mm_6h']), reverse=True)
+            if peak_p90_raw['p90_mm_6h'] - d['p90_mm_6h'] <= 0.1
+        ][:3]
+        peak_p50_d = {
+            **peak_p50_raw,
+            'district': _format_peak_group(tied_p50),
+            'districts': tied_p50,
+            'lon': peak_p50_raw['lon'],
+            'lat': peak_p50_raw['lat'],
+        }
+        peak_p90_d = {
+            **peak_p90_raw,
+            'district': _format_peak_group(tied_p90),
+            'districts': tied_p90,
+            'lon': peak_p90_raw['lon_p90'],
+            'lat': peak_p90_raw['lat_p90'],
+        }
+
+        sel_p10 = max(d['p10_mm_6h'] for d in district_stats)
+        sel_p50 = peak_p50_d['p50_mm_6h']
+        sel_p90 = peak_p90_d['p90_mm_6h']
+        sel_mean = max(d['mean_mm_6h'] for d in district_stats)
+
+        timeline.append({
+            'index': step_idx,
+            'rel_hours': rel_h,
+            'rel_label': rel_tag,
+            'valid_myt': valid_myt.strftime('%a %d %b, %H:%M MYT'),
+            'short_time': valid_myt.strftime('%H:%M'),
+            'interpolated': False,
+            'selangor_p10_mm_6h': round(sel_p10, 1),
+            'selangor_p50_mm_6h': round(sel_p50, 1),
+            'selangor_p90_mm_6h': round(sel_p90, 1),
+            'selangor_mean_mm_6h': round(sel_mean, 1),
+            'p50_est_1h': _est_peak_1h_from_6h(sel_p50),
+            'p90_est_1h': _est_peak_1h_from_6h(sel_p90),
+            'p50_est_1h_range': _est_peak_1h_range(sel_p50),
+            'p90_est_1h_range': _est_peak_1h_range(sel_p90),
+            'p50_category': _jps_storm_category(sel_p50),
+            'p90_category': _jps_storm_category(sel_p90),
+            'agree_mod_pct': peak_p50_d['agree_mod_pct'],
+            'agree_heavy_pct': peak_p90_d['agree_heavy_pct'],
+            'model_compare': {
+                'wn3_p50_mm_6h': round(wn3_sel_p50, 1),
+                'aifs_p50_mm_6h': round(aifs_sel_p50, 1),
+                'wn3_p90_mm_6h': round(wn3_sel_p90, 1),
+                'aifs_p90_mm_6h': round(aifs_sel_p90, 1),
+                'w_wn3_pct': int(round(w_wn3 * 100)),
+                'w_aifs_pct': int(round(w_aifs * 100)),
+                'p50_status': p50_ag_st,
+                'p50_label': p50_ag_lbl,
+                'p90_status': p90_ag_st,
+                'p90_label': p90_ag_lbl,
+            },
+            'peak_p50': peak_p50_d,
+            'peak_p90': peak_p90_d,
+            'all_districts': district_stats,
+            'top_districts': sorted(district_stats, key=lambda x: x['p90_mm_6h'], reverse=True)[:5],
+        })
+
+        frames_p50.append(_build_frame_geojson(
+            c_p50, c_u, c_v, w_lats, w_lons,
+            smooth_rain=sm_p50,
+            peak_point={'lon': peak_p50_d['lon'], 'lat': peak_p50_d['lat'], 'mm_6h': sel_p50, 'district': peak_p50_d['district']},
+            peak_districts=tied_p50,
+            unit_mode='mm_6h',
+            factor=factor,
+        ))
+        frames_p90.append(_build_frame_geojson(
+            c_p90, c_u, c_v, w_lats, w_lons,
+            smooth_rain=sm_p90,
+            peak_point={'lon': peak_p90_d['lon'], 'lat': peak_p90_d['lat'], 'mm_6h': sel_p90, 'district': peak_p90_d['district']},
+            peak_districts=tied_p90,
+            unit_mode='mm_6h',
+            factor=factor,
+        ))
+
+        if step_idx < 5:
+            short_p50.append([[round(float(v), 2) for v in row] for row in c_p50])
+            short_p90.append([[round(float(v), 2) for v in row] for row in c_p90])
+
+    init_summary = f"WN3 {_short_init_hhmm(wn3_snap.get('init_time_utc'))} · AIFS {_short_init_hhmm(aifs_snap.get('init_time_utc'))} MYT"
+
+    return {
+        'schema_version': CACHE_SCHEMA_VERSION,
+        'provider': 'combined',
+        'unit_mode': 'mm_6h',
+        'model_name': 'Combined (WeatherNext 3 + ECMWF AIFS)',
+        'resolution': f'{total_m} AI members · 6h aligned',
+        'source_badge': f'WeatherNext 3 ({wn3_m}) + ECMWF AIFS ({aifs_m})',
+        'source_note': 'Multi-Model Ensemble blending Google WeatherNext 3 (0.1°) + ECMWF AIFS ENS (0.25°)',
+        'init_time_utc': wn3_snap.get('init_time_utc') or aifs_snap.get('init_time_utc'),
+        'init_time_myt': init_summary,
+        'fetched_at_utc': now_utc.isoformat(),
+        'fetched_at_myt': now_utc.astimezone(MYT).strftime('%d %b %Y, %H:%M MYT'),
+        'ensemble_members': total_m,
+        'timeline': timeline,
+        'short_grids': {
+            'lats': [round(float(x), 3) for x in w_lats],
+            'lons': [round(float(x), 3) for x in w_lons],
+            'p50': short_p50,
+            'p90': short_p90,
+        },
         'frames': {
             'p50': frames_p50,
             'p90': frames_p90,
@@ -779,74 +1685,151 @@ def fetch_ecmwf_aifs_ens_snapshot():
 
 
 class StormWatchService:
-    """Thread-safe, disk-cached 48h AI Ensemble Storm Watch + METMalaysia warning service."""
+    """Thread-safe, disk-cached multi-model 48h AI Ensemble Storm Watch (Combined + WeatherNext 3 + ECMWF AIFS ENS)."""
 
-    def __init__(self, cache_path=CACHE_PATH):
-        self.cache_path = Path(cache_path)
-        self.lock = threading.Lock()
-        self.snapshot = None
+    def __init__(self, cache_path=CACHE_PATH, wn3_cache_path=WN3_CACHE_PATH):
+        self.cache_paths = {
+            'ecmwf_aifs_ens': Path(cache_path),
+            'weathernext3': Path(wn3_cache_path),
+        }
+        self.lock = threading.RLock()
+        self.snapshots = {'combined': None, 'weathernext3': None, 'ecmwf_aifs_ens': None}
         self.warnings = []
         self.warnings_at = 0.0
-        self.last_refresh_mono = 0.0
-        self.last_error = None
-        self._refreshing = False
-        self._load_disk_cache()
+        self.last_refresh_mono = {'weathernext3': 0.0, 'ecmwf_aifs_ens': 0.0}
+        self.last_errors = {'combined': None, 'weathernext3': None, 'ecmwf_aifs_ens': None}
+        self._refreshing = {'weathernext3': False, 'ecmwf_aifs_ens': False}
+        self._wn3_ready_flag = _weathernext3_configured()
+        self._load_disk_cache('weathernext3')
+        self._load_disk_cache('ecmwf_aifs_ens')
+        with self.lock:
+            self._rebuild_combined_locked()
 
-    def _load_disk_cache(self):
-        if not self.cache_path.is_file():
+    def _rebuild_combined_locked(self):
+        wn3 = self.snapshots.get('weathernext3')
+        aifs = self.snapshots.get('ecmwf_aifs_ens')
+        if wn3 and aifs:
+            try:
+                comb = build_combined_snapshot(wn3, aifs)
+                if comb:
+                    self.snapshots['combined'] = comb
+                    self.last_errors['combined'] = None
+                    return comb
+            except Exception as exc:
+                self.last_errors['combined'] = f'{type(exc).__name__}: {exc}'
+        return None
+
+    @property
+    def snapshot(self):
+        with self.lock:
+            return (
+                self.snapshots.get('combined')
+                or self.snapshots.get('weathernext3')
+                or self.snapshots.get('ecmwf_aifs_ens')
+            )
+
+    def _preferred_provider(self, requested='auto'):
+        req = str(requested or 'auto').strip().lower()
+        if req in ('combined', 'consensus', 'blend', 'mme'):
+            return 'combined'
+        if req in ('ecmwf', 'aifs', 'ecmwf_aifs_ens'):
+            return 'ecmwf_aifs_ens'
+        if req in ('wn3', 'weathernext', 'weathernext3'):
+            return 'weathernext3'
+        # Auto: prefer Combined (WeatherNext 3 + ECMWF AIFS) whenever WeatherNext 3 is signed in (or cached).
+        if self._wn3_ready_flag or self.snapshots.get('weathernext3') is not None:
+            return 'combined'
+        return 'ecmwf_aifs_ens'
+
+    def available_providers(self):
+        if self._wn3_ready_flag or self.snapshots.get('weathernext3') is not None:
+            return ['combined', 'weathernext3', 'ecmwf_aifs_ens']
+        return ['ecmwf_aifs_ens']
+
+    def _load_disk_cache(self, provider):
+        cpath = self.cache_paths.get(provider)
+        if not cpath or not cpath.is_file():
             return
         try:
-            data = json.loads(self.cache_path.read_text(encoding='utf-8'))
+            data = json.loads(cpath.read_text(encoding='utf-8'))
             if (
                 isinstance(data, dict)
                 and int(data.get('schema_version') or 0) >= CACHE_SCHEMA_VERSION
                 and data.get('timeline')
                 and data.get('frames')
             ):
-                self.snapshot = data
+                self.snapshots[provider] = data
         except Exception:
             pass
 
-    def _save_disk_cache(self, data):
+    def _save_disk_cache(self, provider, data):
+        cpath = self.cache_paths.get(provider)
+        if not cpath:
+            return
         try:
-            tmp = self.cache_path.with_suffix('.json.tmp')
+            tmp = cpath.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
-            tmp.replace(self.cache_path)
+            tmp.replace(cpath)
         except Exception:
             pass
 
-    def refresh_now(self):
-        """Fetch latest ECMWF AIFS ENS slice + METMalaysia warnings synchronously."""
+    def refresh_now(self, provider='auto'):
+        """Fetch latest ensemble slice for requested provider (falling back cleanly if one model is unavailable)."""
+        prov = self._preferred_provider(provider)
+        if prov == 'combined':
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_wn3 = pool.submit(self.refresh_now, 'weathernext3')
+                f_aifs = pool.submit(self.refresh_now, 'ecmwf_aifs_ens')
+                wn3_d = f_wn3.result()
+                aifs_d = f_aifs.result()
+            with self.lock:
+                comb = self._rebuild_combined_locked()
+                if comb:
+                    return comb
+                return wn3_d or aifs_d or self.snapshots.get('weathernext3') or self.snapshots.get('ecmwf_aifs_ens')
+
         with self.lock:
-            if self._refreshing:
-                return self.snapshot
-            self._refreshing = True
+            if self._refreshing.get(prov):
+                return self.snapshots.get(prov)
+            self._refreshing[prov] = True
         try:
-            data = fetch_ecmwf_aifs_ens_snapshot()
+            if prov == 'weathernext3':
+                data = fetch_weathernext3_snapshot()
+                self._wn3_ready_flag = True
+            else:
+                data = fetch_ecmwf_aifs_ens_snapshot()
             warnings = fetch_metmalaysia_warnings()
             with self.lock:
-                self.snapshot = data
+                self.snapshots[prov] = data
                 self.warnings = warnings
                 self.warnings_at = time.monotonic()
-                self.last_refresh_mono = time.monotonic()
-                self.last_error = None
-            self._save_disk_cache(data)
+                self.last_refresh_mono[prov] = time.monotonic()
+                self.last_errors[prov] = None
+                self._rebuild_combined_locked()
+            self._save_disk_cache(prov, data)
             return data
         except Exception as exc:
             with self.lock:
-                self.last_error = f'{type(exc).__name__}: {exc}'
-            return self.snapshot
+                self.last_errors[prov] = f'{type(exc).__name__}: {exc}'
+                existing = self.snapshots.get(prov)
+            if str(provider).lower() == 'auto' and prov == 'weathernext3' and existing is None:
+                return self.refresh_now(provider='ecmwf_aifs_ens')
+            return existing
         finally:
             with self.lock:
-                self._refreshing = False
+                self._refreshing[prov] = False
 
-    def _maybe_trigger_bg_refresh(self):
+    def _maybe_trigger_bg_refresh(self, provider):
+        if provider == 'combined':
+            self._maybe_trigger_bg_refresh('weathernext3')
+            self._maybe_trigger_bg_refresh('ecmwf_aifs_ens')
+            return
         now_m = time.monotonic()
         with self.lock:
-            stale = (self.snapshot is None) or (now_m - self.last_refresh_mono >= REFRESH_INTERVAL_SECONDS)
-            busy = self._refreshing
+            stale = (self.snapshots.get(provider) is None) or (now_m - self.last_refresh_mono.get(provider, 0.0) >= REFRESH_INTERVAL_SECONDS)
+            busy = self._refreshing.get(provider, False)
         if stale and not busy:
-            threading.Thread(target=self.refresh_now, name='storm-watch-refresh', daemon=True).start()
+            threading.Thread(target=self.refresh_now, args=(provider,), name=f'storm-watch-{provider}', daemon=True).start()
 
     def _get_warnings(self):
         now_m = time.monotonic()
@@ -859,73 +1842,95 @@ class StormWatchService:
             self.warnings_at = time.monotonic()
         return list(w)
 
-    def get_payload(self, scenario='p50', step=None, force_sync=False):
+    def get_payload(self, scenario='p50', step=None, force_sync=False, provider='auto'):
         """Return lightweight metadata + timeline + requested GeoJSON frame(s) for the UI."""
+        prov = self._preferred_provider(provider)
         with self.lock:
-            snap = self.snapshot
-        if snap is None or force_sync:
-            snap = self.refresh_now()
+            snap = self.snapshots.get(prov)
+        if prov == 'combined':
+            if force_sync:
+                snap = self.refresh_now(provider='combined')
+            elif snap is None:
+                # Fetch whichever base model is missing (in parallel if both missing), then build combined.
+                missing = []
+                with self.lock:
+                    if self.snapshots.get('weathernext3') is None:
+                        missing.append('weathernext3')
+                    if self.snapshots.get('ecmwf_aifs_ens') is None:
+                        missing.append('ecmwf_aifs_ens')
+                if len(missing) == 2:
+                    snap = self.refresh_now(provider='combined')
+                elif len(missing) == 1:
+                    self.refresh_now(provider=missing[0])
+                    with self.lock:
+                        snap = self._rebuild_combined_locked() or self.snapshots.get('weathernext3') or self.snapshots.get('ecmwf_aifs_ens')
+                else:
+                    with self.lock:
+                        snap = self._rebuild_combined_locked() or self.snapshots.get('weathernext3') or self.snapshots.get('ecmwf_aifs_ens')
+            else:
+                self._maybe_trigger_bg_refresh('combined')
         else:
-            self._maybe_trigger_bg_refresh()
+            if snap is None or force_sync:
+                snap = self.refresh_now(provider=provider if provider != 'auto' else prov)
+                if snap is None and str(provider).lower() == 'auto' and prov == 'weathernext3':
+                    prov = 'ecmwf_aifs_ens'
+                    snap = self.snapshots.get(prov) or self.refresh_now(provider=prov)
+            else:
+                self._maybe_trigger_bg_refresh(prov)
 
         warnings = self._get_warnings()
         if not snap:
             return {
                 'ready': False,
-                'error': self.last_error or 'Fetching latest 51-member ECMWF AI ensemble from dynamical.org…',
+                'provider': prov,
+                'available_providers': self.available_providers(),
+                'error': self.last_errors.get(prov) or 'Fetching latest AI ensemble forecast…',
                 'warnings': warnings,
             }
 
         sc = 'p90' if str(scenario or '').lower() == 'p90' else 'p50'
         timeline = snap['timeline']
         frames = snap['frames'].get(sc) or snap['frames']['p50']
-
-        if step is not None:
-            try:
-                idx = max(0, min(len(frames) - 1, int(step)))
-            except (TypeError, ValueError):
-                idx = 0
-            return {
-                'ready': True,
-                'provider': snap['provider'],
-                'model_name': snap['model_name'],
-                'resolution': snap['resolution'],
-                'source_note': snap['source_note'],
-                'init_time_myt': snap['init_time_myt'],
-                'fetched_at_myt': snap['fetched_at_myt'],
-                'ensemble_members': snap['ensemble_members'],
-                'scenario': sc,
-                'step': idx,
-                'timeline': timeline,
-                'geojson': frames[idx],
-                'warnings': warnings,
-                'stale_error': self.last_error,
-            }
-
-        return {
+        actual_prov = snap.get('provider') or prov
+        common = {
             'ready': True,
-            'provider': snap['provider'],
+            'provider': actual_prov,
+            'available_providers': self.available_providers(),
+            'unit_mode': snap.get('unit_mode') or ('mm_1h' if actual_prov == 'weathernext3' else 'mm_6h'),
             'model_name': snap['model_name'],
             'resolution': snap['resolution'],
+            'source_badge': snap.get('source_badge') or ('Google DeepMind · GCS Zarr' if actual_prov == 'weathernext3' else 'Free open data · dynamical.org'),
             'source_note': snap['source_note'],
             'init_time_myt': snap['init_time_myt'],
             'fetched_at_myt': snap['fetched_at_myt'],
             'ensemble_members': snap['ensemble_members'],
             'scenario': sc,
             'timeline': timeline,
-            'frames': frames,
             'warnings': warnings,
-            'stale_error': self.last_error,
+            'stale_error': self.last_errors.get(actual_prov),
         }
+
+        if step is not None:
+            try:
+                idx = max(0, min(len(frames) - 1, int(step)))
+            except (TypeError, ValueError):
+                idx = 0
+            return {**common, 'step': idx, 'geojson': frames[idx]}
+
+        return {**common, 'frames': frames}
 
     def forecast_rain_at(self, lon, lat, horizon_hours=3, district=None):
         """Fast non-blocking spatial lookup of upcoming Storm Watch rainfall at (lon, lat) over next horizon_hours.
 
         Used by FloodForecaster to implement Nevo et al. (2022) Hindcast + Forecast coupling without ever
-        blocking live JPS requests on external network I/O.
+        blocking live JPS requests on external network I/O. Prefers the 115-member Combined multi-model blend.
         """
         with self.lock:
-            snap = self.snapshot
+            snap = (
+                self.snapshots.get('combined')
+                or self.snapshots.get('weathernext3')
+                or self.snapshots.get('ecmwf_aifs_ens')
+            )
         if not snap or not snap.get('timeline'):
             return None
         try:
@@ -1029,6 +2034,9 @@ class StormWatchService:
                 'category': peak_p50_step['p50_category'],
                 'district': peak_p50_step['peak_p50']['district'],
                 'ensemble_agreement_pct': peak_p50_step['agree_mod_pct'],
+                'model_agreement': (peak_p50_step.get('model_compare') or {}).get('p50_label'),
+                'wn3_mm_6h': (peak_p50_step.get('model_compare') or {}).get('wn3_p50_mm_6h'),
+                'aifs_mm_6h': (peak_p50_step.get('model_compare') or {}).get('aifs_p50_mm_6h'),
             },
             'peak_worst_case_p90': {
                 'time': peak_p90_step['valid_myt'],
@@ -1038,6 +2046,9 @@ class StormWatchService:
                 'category': peak_p90_step['p90_category'],
                 'district': peak_p90_step['peak_p90']['district'],
                 'ensemble_heavy_agreement_pct': peak_p90_step['agree_heavy_pct'],
+                'model_agreement': (peak_p90_step.get('model_compare') or {}).get('p90_label'),
+                'wn3_mm_6h': (peak_p90_step.get('model_compare') or {}).get('wn3_p90_mm_6h'),
+                'aifs_mm_6h': (peak_p90_step.get('model_compare') or {}).get('aifs_p90_mm_6h'),
             },
             'next_48h_steps': [
                 {
