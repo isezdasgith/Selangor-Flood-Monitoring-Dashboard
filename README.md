@@ -3,16 +3,16 @@
 
 # Selangor Flood Monitoring Dashboard (GeoLibre + PostGIS + Ask Hermes)
 
-A real-time flood monitoring, forecasting, and geospatial intelligence dashboard for **Selangor, Kuala Lumpur, and Putrajaya**, combining official JPS hydrological telemetry, **1–6h tide-aware ML flood forecasting**, **48h multi-model AI Storm Watch (Combined Google WeatherNext 3 + ECMWF AIFS · 115 AI members)**, **30m Copernicus DEM terrain runoff & simulation**, **OSM Road & Critical Facility Exposure**, flood news & multilingual X social reports, community pothole verification, PostgreSQL/PostGIS archiving, and **Ask Hermes** (18 read-only MCP tools with interactive GeoLibre map visualizations).
+A real-time flood monitoring, forecasting, and geospatial intelligence dashboard for **Selangor, Kuala Lumpur, and Putrajaya**, combining official JPS hydrological telemetry, **1–6h tide-aware ML flood forecasting**, **48h multi-model AI Storm Watch (Combined Google WeatherNext 3 + ECMWF AIFS · 115 AI members)**, **30m Copernicus DEM terrain runoff, simulation & Flood Hotspots (HAND + TWI + PostGIS history)**, **OSM Road & Critical Facility Exposure**, flood news & multilingual X social reports, community pothole verification, PostgreSQL/PostGIS archiving, and **Ask Hermes** (19 read-only MCP tools with interactive GeoLibre map visualizations).
 
 ## Key Features
 
 - **Official JPS Telemetry (every 5 min):** Collects and deduplicates river water levels, rainfall gauges, telemetry alerts, siren notifications, and siren stations into PostgreSQL/PostGIS (`selangor_monitoring.jps_records`).
 - **48-Hour Multi-Model AI `Storm Watch (AI)`:** Combines **Google DeepMind WeatherNext 3** (`0.1°` hourly, 64 members) and **ECMWF AIFS ENS** (`0.25°` 6h, 51 members) into a **115-member Combined forecast** with a live **Model Agreement** badge, plus 1-click switching to individual `WeatherNext 3` and `ECMWF AIFS` views, live **METMalaysia warnings**, wind vectors, and automatic zero-crash fallback to free ECMWF AIFS if Google login is not configured.
 - **1–6h Tide-Aware Hybrid Flood Risk Forecast:** Combines live JPS water levels, Port Klang tide forecasts (`Open-Meteo Marine` + harmonic fallback), split Tidal/Inland Ridge + calibrated Logistic ML v2 models, 6-basin upstream-to-downstream wave routing, Storm Watch rainfall coupling, 7-day stuck-sensor QC, and a live `Accuracy & Tide` verification scorecard.
-- **30m Copernicus DEM Terrain Runoff, Simulator & Road Exposure:** Toggleable `3D Elevation DEM`, live raining-gauge terrain runoff (`Live Rain Runoff`), multi-spot `Simulate Rain`, and OpenStreetMap `Road & Facility Exposure` highlighting affected highway corridors, hospitals, Bomba fire stations, and PPS shelters.
+- **30m Copernicus DEM Terrain Runoff, Simulator, Flood Hotspots & Road Exposure:** Toggleable `3D Elevation DEM`, structural `Flood Hotspots` (HAND + TWI + PostGIS JPS/news flood history with Combined, Terrain Only, and History Only modes plus interactive hover/click inspection), live raining-gauge terrain runoff (`Live Rain Runoff`), multi-spot `Simulate Rain`, and OpenStreetMap `Road & Facility Exposure` highlighting affected highway corridors, hospitals, Bomba fire stations, and PPS shelters.
 - **Online Flood News, Multilingual X & Community Pothole Reports:** Automated news scraping, multilingual (EN/BM/ZH) X collection (capped at 100 posts/day), and community pothole photo uploads verified by Gemini Vision (coordinated via a shared free-tier rate limiter in `services/gemini_rate_limit.py`).
-- **Ask Hermes AI Assistant (18 read-only MCP tools):** Embedded in `/full/` via a dedicated local Hermes gateway (`127.0.0.1:8643`), returning live telemetry, flood forecasts, Storm Watch model agreement, road exposure, news/X/pothole records, and clickable **Show on map** / **Visualize on map** actions.
+- **Ask Hermes AI Assistant (19 read-only MCP tools):** Embedded in `/full/` via a dedicated local Hermes gateway (`127.0.0.1:8643`), returning live telemetry, flood forecasts, Storm Watch model agreement, flood hotspots, road exposure, news/X/pothole records, and clickable **Show on map** / **Visualize on map** actions.
 - **Shareable Web Dashboard:** Serves a read-only viewer at `/` and the full GeoLibre Web app + Ask Hermes at `/full/` on port `8782` (designed for Cloudflare Quick Tunnel sharing while keeping PostgreSQL `5432`, local API `8781`, and Hermes `8643` strictly local).
 
 ## Repository Layout
@@ -29,9 +29,10 @@ A real-time flood monitoring, forecasting, and geospatial intelligence dashboard
 | `services/monitoring_http.py`, `services/hosted_map.py` | Local API (`8781`), public dashboard (`8782`), GeoJSON endpoints, and `/full/` hosting |
 | `services/storm_watch.py`, `services/weathernext_login.py`, `services/storm_watch_ui.js` | 48h Multi-Model AI Storm Watch (Combined 115-member + WeatherNext 3 + ECMWF AIFS + METMalaysia warnings) and one-time Google login helper |
 | `services/flood_forecast.py`, `services/flood_ml.py`, `services/tide_service.py` | 1–6h tide-aware hybrid flood forecast, Port Klang tide service, 7-day stuck-sensor QC, live rain runoff & rainfall simulator |
-| `services/selangor_dem.py`, `services/road_impact.py`, `services/road_impact_ui.js` | 30m Copernicus DEM terrain routing and OSM highway/hospital/Bomba/PPS flood exposure overlay |
+| `services/selangor_dem.py`, `services/flood_hotspots.py`, `services/flood_hotspots_ui.js` | 30m Copernicus DEM terrain routing and Flood-Prone Hotspots susceptibility engine (HAND + TWI + PostGIS history) |
+| `services/road_impact.py`, `services/road_impact_ui.js` | OSM highway, hospital, Bomba, and PPS flood exposure overlay |
 | `services/Flood_News_Collector.py`, `services/X_Flood_Collector.py`, `services/Pothole_Collector.py`, `services/gemini_rate_limit.py` | Flood news, multilingual X, and Gemini Vision pothole collectors with shared free-tier rate pacing |
-| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.*` | 18-tool Node MCP server, isolated Hermes gateway launcher, rate-limited chat proxy, and browser chat UI |
+| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.*` | 19-tool Node MCP server, isolated Hermes gateway launcher, rate-limited chat proxy, and browser chat UI |
 | `HANDOFF.md`, `START_HERE.txt` | Full technical handoff, runbooks, troubleshooting, and database verification queries |
 
 ## Quick Start
@@ -65,4 +66,4 @@ A real-time flood monitoring, forecasting, and geospatial intelligence dashboard
 ## Security Notes
 - No API keys, tokens, credentials, or database passwords are stored in this repository.
 - PostgreSQL (`5432`), the data API (`8781`), and the Hermes gateway (`8643`) bind only to `127.0.0.1`.
-- Ask Hermes runs in an isolated profile with only its 18 read-only `selangor_monitoring` MCP tools enabled.
+- Ask Hermes runs in an isolated profile with only its 19 read-only `selangor_monitoring` MCP tools enabled.

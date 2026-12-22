@@ -201,6 +201,7 @@
   function findInsertBeforeId(map) {
     const layers = map?.getStyle?.()?.layers || [];
     const prefixes = [
+      'selangor-flood-hotspots-layer',
       'selangor-storm-watch-fill',
       'layer-selangor-state-mask',
       'selangor-live-runoff-fill',

@@ -11,6 +11,7 @@ import Flood_News_Collector as news
 import Pothole_Collector as potholes
 import X_Flood_Collector as x_flood
 from flood_forecast import FloodForecaster
+from flood_hotspots import FloodHotspotsService
 from road_impact import RoadImpactService
 from storm_watch import StormWatchService
 from hosted_map import JpsMap
@@ -56,16 +57,17 @@ def main():
             storm_watch = StormWatchService()
             forecaster = FloodForecaster(store=store, storm_watch=storm_watch)
             road_impact = RoadImpactService()
+            flood_hotspots = FloodHotspotsService(store=store)
             renderer = JpsMap(store)
             local = resources.enter_context(DashboardServer(
                 LOCAL_PORT, store, collector, renderer, x_collector=x_collector,
                 pothole_collector=pothole_collector, flood_forecaster=forecaster, storm_watch=storm_watch,
-                road_impact=road_impact,
+                road_impact=road_impact, flood_hotspots=flood_hotspots,
             ))
             viewer = resources.enter_context(DashboardServer(
                 PUBLIC_PORT, store, collector, renderer, base, x_collector=x_collector,
                 pothole_collector=pothole_collector, flood_forecaster=forecaster, storm_watch=storm_watch,
-                road_impact=road_impact,
+                road_impact=road_impact, flood_hotspots=flood_hotspots,
             ))
             workers = [Thread(target=collect_jps, args=(store, stop), daemon=True),
                        Thread(target=collector.run, args=(stop,), daemon=True),
@@ -85,6 +87,9 @@ def main():
             if road_impact.ready:
                 c = road_impact.counts
                 print(f"Road & Facility Exposure (OSM + 30m DEM): Loaded {c['roads']} roads, {c['hospitals']} hospitals, {c['bomba']} Bomba, {c['shelters']} PPS sites.", flush=True)
+            if flood_hotspots.ready:
+                hs = flood_hotspots.history_stats
+                print(f"Flood Hotspots (HAND + TWI + PostGIS): Ready ({hs['jps_stations']} JPS alert stations, {hs['news_reports']} flood news reports).", flush=True)
             Thread(target=storm_watch.refresh_now, name='storm-watch-startup', daemon=True).start()
             if not renderer.node:
                 print("Node.js is required for the web viewer's JPS layers. Local GeoLibre can still use the saved feeds.", flush=True)

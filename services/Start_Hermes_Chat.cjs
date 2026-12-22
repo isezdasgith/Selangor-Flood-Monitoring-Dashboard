@@ -14,7 +14,7 @@ const toolNames = [
   'district_overview', 'threshold_history', 'compare_station_readings', 'search_flood_reports',
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
-  'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h', 'road_flood_impact',
+  'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h', 'road_flood_impact', 'flood_hotspots',
 ];
 
 async function records(endpoint, filters) {
@@ -154,6 +154,12 @@ async function serveTools() {
       horizon: z.number().int().refine((v) => [0, 1, 3, 6].includes(v), { message: 'Choose horizon 0, 1, 3, or 6 hours.' }).default(3),
     }),
   }, (filters) => records('/api/road-impact', filters));
+  server.registerTool('flood_hotspots', {
+    description: 'Query Selangor structural flood-prone susceptibility rankings and chronic flood hotspots computed from 30m Copernicus DEM HAND (Height Above Nearest Drainage) + TWI (Topographic Wetness Index) fused with historical PostGIS JPS river Alert/Warning/Danger exceedances and archived flood news. Note: shows terrain & recently observed susceptibility, not an official JPS 100-year ARI hazard map.',
+    inputSchema: z.object({
+      district: district.optional(),
+    }),
+  }, (filters) => records('/api/flood-hotspots', filters));
   server.registerTool('pothole_reports', {
     description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
     inputSchema: z.object({

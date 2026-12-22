@@ -184,6 +184,7 @@
       const liveBtn = document.getElementById('selangor-live-runoff-btn');
       const simBtn = document.getElementById('selangor-sim-rain-front-btn') || document.getElementById('selangor-sim-rain-btn');
       const roadBtn = document.getElementById('selangor-road-impact-btn');
+      const hotspotsBtn = document.getElementById('selangor-hotspots-btn');
       const rainDock = document.getElementById('selangor-rain-tools-dock');
       const dem = document.getElementById('selangor-dem-ui');
       const pothole = document.querySelector('div#selangor-pothole-ui');
@@ -191,7 +192,7 @@
       if (hermesBtn && !hermesBtn.id) hermesBtn.id = 'selangor-hermes-open-btn';
 
       // Group 1: Storm Watch + Live Rain Runoff + Simulate Rain
-      // Group 2: Road Exposure + 3D Elevation DEM
+      // Group 2: Road Exposure + 3D Elevation DEM + Flood Hotspots
       // Group 3: Report Pothole + Ask Hermes
       const desired = [];
       if (sw) desired.push(sw);
@@ -201,6 +202,7 @@
       const g2 = [];
       if (roadBtn) g2.push(roadBtn);
       if (dem) g2.push(dem);
+      if (hotspotsBtn) g2.push(hotspotsBtn);
       const g3 = [];
       if (pothole) g3.push(pothole);
       if (hermesBtn) g3.push(hermesBtn);
@@ -265,6 +267,7 @@
       'selangor-storm-watch-bar',
       'selangor-storm-watch-tip',
       'selangor-dem-legend',
+      'selangor-hotspots-card',
       'selangor-pothole-backdrop',
       'selangor-pothole-pick-banner',
     ];
@@ -318,6 +321,7 @@
     inject('selangor-storm-watch-script', '/full/storm-watch.js');
     inject('selangor-live-runoff-script', '/full/live-runoff.js');
     inject('selangor-road-impact-script', '/full/road-impact.js');
+    inject('selangor-flood-hotspots-script', '/full/flood-hotspots.js');
     mountUnifiedDock();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadExtraUi, { once: true });

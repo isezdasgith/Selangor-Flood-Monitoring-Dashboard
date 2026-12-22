@@ -1,6 +1,6 @@
 # Selangor Flood Monitoring Dashboard — Complete Technical & Project Handoff
 
-**Last updated:** 21 December 2026 (Malaysia Time, UTC+8)  
+**Last updated:** 22 December 2026 (Malaysia Time, UTC+8)  
 **GitHub repository:** `https://github.com/isezdasgith/Selangor-Flood-Monitoring-Dashboard` (branch `main`)  
 **Workspace root:** `D:\Downloads\GeoLibre`  
 **Active project directory:** `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`
@@ -13,7 +13,7 @@
 
 The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, forecasting, and AI assistant platform built on **GeoLibre (MapLibre GL)**, **Python (`http.server` + `psycopg` + `numpy`)**, **PostgreSQL/PostGIS**, and **Ask Hermes (Node.js MCP gateway)**.
 
-### Complete Feature Inventory (as of 21 Dec 2026)
+### Complete Feature Inventory (as of 22 Dec 2026)
 
 1. **Live JPS Selangor Telemetry & PostGIS Archival**
    - Polls official JPS feeds every ~5 minutes (`water`, `rain`, `alerts`, `sirens`, `sirenStations`, `territories`) and deduplicates history in PostgreSQL/PostGIS (`selangor_monitoring.jps_records` & `feed_state`).
@@ -72,16 +72,21 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
    - Intersects active `Simulate Rain`, `Live Rain Runoff`, or `1–6h Flood Forecast` footprints and reports honest spatial flood-zone exposure (`Low` yellow / `Moderate` orange / `High Core` red) and exposed `km` without claiming official road closures or street water depth.
    - Highlights full affected major highway corridors transitioning smoothly from **Emerald Green (`Clear Hwy`) → Lime → Yellow → Orange** approaching the flood footprint, then **Yellow / Orange / Red** inside the zone, while skipping elevated bridges and flagging Hospitals/Bomba/PPS as **`In zone`** or **`Nearby (<1.2 km)`** (plus a dry-day `Show all Hospitals & Bomba` toggle).
 
-8. **Unified Centered Dock, Fullscreen Support & Mobile Polish** *(Updated 18 Dec 2026)*
+8. **Structural Flood-Prone Hotspots Layer (`flood_hotspots.py`, `flood_hotspots_ui.js`)** *(Built 22 Dec 2026)*
+   - Dedicated **`Flood Hotspots`** dock button mapping Selangor's chronic flood susceptibility even on dry days by combining **30m Copernicus DEM hydrology** — **HAND** (Height Above Nearest Drainage, *Nobre et al., 2011*) + **TWI** (Topographic Wetness Index, *Beven & Kirkby, 1979*, with a `0.0045` coastal-flat slope floor) — fused with **live PostGIS flood history** (JPS river Alert/Warning/Danger exceedance episodes with flatline-sensor filtering + archived flood news & X report density).
+   - **3 interactive view modes:** **`Combined (HAND + TWI + Hist)`** (default with terrain-history synergy boost), **`Terrain Only (HAND + TWI)`**, and **`History Only (JPS + News)`** rendered as Selangor-clipped RGBA PNG overlays (`~275 ms` warm startup from `services/selangor_hotspots_terrain.npz`, gitignored).
+   - Includes live hover & click point inspection (`score/100`, `HAND`, `TWI`, elevation, nearby JPS alert stations & flood news, plain-English explanation), opacity slider, and a clickable **Most Flood-Prone Districts** ranking list that flies straight to each district's peak flood bowl. *(Honest caveat: shows structural terrain & recently observed susceptibility — not an official JPS 100-year ARI hazard map; 30m DEM excludes underground storm drains/pumps.)*
+
+9. **Unified Centered Dock, Fullscreen Support & Mobile Polish** *(Updated 22 Dec 2026)*
    - Automatic desktop-width mobile viewport (`<meta name="viewport" content="width=1024, viewport-fit=cover">`) in `dashboard_startup.js` and `monitoring_http.py` so mobile phones (e.g. Samsung S26 Ultra) open directly in full desktop layout without tapping "Desktop site".
-   - All **7** front-page buttons live inside one centered dark-glass dock (`#selangor-main-dock`, completely clear of the `30 km` scale bar and JPS panel), grouped cleanly with vertical dividers:
-     `[Storm Watch (AI)] [Live Rain Runoff · N] [Simulate Rain]` | `[Road Exposure] [3D Elevation DEM]` | `[Report Pothole] [Ask Hermes]`
+   - All **8** front-page buttons live inside one centered dark-glass dock (`#selangor-main-dock`, completely clear of the `30 km` scale bar and JPS panel), grouped cleanly with vertical dividers:
+     `[Storm Watch (AI)] [Live Rain Runoff · N] [Simulate Rain]` | `[Road Exposure] [3D Elevation DEM] [Flood Hotspots]` | `[Report Pothole] [Ask Hermes]`
    - **Ask Hermes** starts closed by default (`showChat(false)`) and toggles the bottom-right resizable chat drawer cleanly.
    - **Fullscreen overlay preservation (`fullscreenchange`):** Automatically moves the unified dock, floating timeline bars, panels, and Ask Hermes into GeoLibre's fullscreen container when entering fullscreen (and back to `document.body` on exit).
    - Gzip compression (`compress=True`) enabled on all heavy JSON/GeoJSON endpoints.
 
-9. **Ask Hermes AI Assistant (`Start_Hermes_Chat.cjs`, `hermes_chat.py`, `hermes_panel.js`)**
-   - **18 read-only MCP tools** querying the local API on port `8781` (including `road_flood_impact` and the upgraded `flood_risk_forecast` returning live Port Klang tide & holdout verification metrics), plus clickable **Show on map** and **Visualize on map** buttons and a resizable chat window.
+10. **Ask Hermes AI Assistant (`Start_Hermes_Chat.cjs`, `hermes_chat.py`, `hermes_panel.js`)**
+   - **19 read-only MCP tools** querying the local API on port `8781` (including `flood_hotspots`, `road_flood_impact`, `storm_watch_48h`, and the upgraded `flood_risk_forecast` returning live Port Klang tide & holdout verification metrics), plus clickable **Show on map** and **Visualize on map** buttons and a resizable chat window.
 
 ---
 
@@ -105,6 +110,7 @@ All paths below are relative to `D:\Downloads\GeoLibre\Selangor_Monitoring_Combi
 | `services/flood_ml.py`, `services/flood_ml_model.json` | Tide-aware split Tidal/Inland residual Ridge + calibrated Logistic v2 models trained on live JPS history with chronological holdout scorecard |
 | `services/tide_service.py` | Live Port Klang sea-level & tide service (Open-Meteo Marine + 4-constituent `M2/S2/K1/O1` harmonic fallback, disk-cached in `port_klang_tide_cache.json`) |
 | `services/road_impact.py`, `services/road_impact_ui.js`, `services/selangor_infra.json` | Selangor OSM Road & Critical Infrastructure flood-exposure engine, full highway corridor gradient overlay, and cached OSM dataset (`117` hospitals, `66` Bomba, `1,198` PPS, `13,583` roads) |
+| `services/flood_hotspots.py`, `services/flood_hotspots_ui.js` | Structural Flood-Prone Hotspots engine (30m DEM HAND + TWI + PostGIS JPS/News history), 3-mode RGBA PNG overlays (`combined` / `terrain` / `history`), live point inspector, and clickable district rankings |
 | `services/storm_watch.py`, `services/weathernext_login.py` | Multi-model 48h AI Storm Watch (**Combined 115-member** blend + **Google WeatherNext 3** `0.1°` hourly via sharded GCS Zarr v3 + **ECMWF AIFS ENS** `0.25°` 6h fallback + METMalaysia warnings) and portable one-time Google OAuth / ADC helper |
 | `services/gemini_rate_limit.py` | Shared Gemini API free-tier rate pacer & 429 cooldown coordinator used by News, X, and Pothole collectors |
 | `services/Flood_News_Collector.py`, `Flood_News_Places.json`, `Flood_News_Areas.geojson` | Online flood news scraper, 2-stage AI filter, and Selangor geolocation |
@@ -117,7 +123,7 @@ All paths below are relative to `D:\Downloads\GeoLibre\Selangor_Monitoring_Combi
 | `services/storm_watch_ui.js` | `[Storm Watch (AI)]` button, draggable 48h card, p10–p90 SVG chart, timeline player, graduated isohyet contour outlines, wind arrows toggle, and `Preview Peak on 30m DEM Terrain` |
 | `services/dem_control.js` | `[3D Elevation DEM]` button, opacity/3D-tilt legend, and live hover elevation readout |
 | `services/pothole_panel.html`, `services/pothole_panel.js` | `[Report Pothole]` photo upload modal & community submission flow |
-| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.html`, `services/hermes_panel.js` | Node.js MCP server (18 tools), gateway proxy, rate limiter, and resizable Ask Hermes chat UI (auto-closed on load) |
+| `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.html`, `services/hermes_panel.js` | Node.js MCP server (19 tools), gateway proxy, rate limiter, and resizable Ask Hermes chat UI (auto-closed on load) |
 | `D:\Downloads\GeoLibre\GeoLibre-Web-Source` | Upstream GeoLibre web app source and compiled `apps\geolibre-desktop\dist\` served at `/full/` |
 
 ---
@@ -196,6 +202,8 @@ Share `https://<name>.trycloudflare.com/full/`.
 | `/full/project.geolibre.json` | Dynamic hosted GeoLibre project pointing to current origin's map feeds |
 | `/full/api/forecast-accuracy` | Live Port Klang tide status + chronological holdout verification scorecard (`+1h / +3h / +6h` RMSE, skill %, tidal/inland breakdown, alert precision/recall) |
 | `/full/api/road-impact?mode=live\|simulate\|forecast\|facilities` | Selangor OSM road & critical facility spatial flood exposure + full affected highway corridor gradients (gzipped) |
+| `/full/api/flood-hotspots/overlay.png?mode=combined\|terrain\|history` | Selangor-clipped RGBA PNG flood susceptibility overlay (HAND + TWI + PostGIS history) |
+| `/full/api/flood-hotspots/inspect?lon=...&lat=...&mode=...` & `/summary` | Point inspection (`score`, `HAND`, `TWI`, elevation, nearby JPS alerts/news) and district susceptibility rankings |
 | `/full/api/storm-watch?scenario=p50\|p90&provider=auto\|combined\|weathernext3\|ecmwf_aifs_ens&refresh=0\|1` | 48h Combined 115-member blend, Google WeatherNext 3 (`0.1°` 1h), or ECMWF AIFS ENS (`0.25°` 6h) + METMalaysia warnings payload (gzipped) |
 | `/full/api/live-rain-runoff?metric=1h\|today&min_mm=11&count_only=0\|1` | Live JPS raining-gauge 30m DEM runoff basins, flow lines, gauge pins & badge counts (gzipped) |
 | `/full/api/simulate-rain?spots=lon,lat,rain;...&wetness=live&horizon=3` | Multi-spot interactive 30m DEM rainfall simulator (gzipped) |
@@ -223,7 +231,7 @@ Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 
 ---
 
-## 6. Ask Hermes MCP Tools (18 Total in `Start_Hermes_Chat.cjs`)
+## 6. Ask Hermes MCP Tools (19 Total in `Start_Hermes_Chat.cjs`)
 
 | Tool | Purpose |
 | --- | --- |
@@ -245,6 +253,7 @@ Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 | `flood_risk_forecast` | Query the 1–6h tide-aware hybrid JPS + ML v2 flood risk forecast (includes live Port Klang tide & holdout verification metrics) |
 | `storm_watch_48h` | Query the 48h Combined (WeatherNext 3 + ECMWF AIFS · 115 members) AI Storm Watch, inter-model agreement, and METMalaysia warnings |
 | `road_flood_impact` | Query Selangor OSM highways, hospitals, Bomba & PPS intersecting active Live Runoff or 1–6h Flood Forecast zones |
+| `flood_hotspots` | Query Selangor structural flood-prone susceptibility rankings & chronic flood bowls (30m DEM HAND + TWI + PostGIS JPS/News history) |
 
 ---
 
@@ -268,7 +277,7 @@ Database: `Selangor Geolibre Dashboard` (`127.0.0.1:5432`, user `postgres`).
 6. **MapLibre `isStyleLoaded()` Caveat (CRITICAL):**
    - Calling `map.addSource(...)` or `source.setData(...)` on a GeoJSON source immediately makes `map.isStyleLoaded()` return `false` while MapLibre's worker parses tiles. Never gate `map.addLayer(...)` on `map.isStyleLoaded()` after `addSource`/`setData`; use `isStyleReady(map)` (`map.isStyleLoaded() || map.getStyle()?.layers?.length > 0`) **before** adding sources/layers.
 7. **Runtime Caches Excluded from Git:**
-   - `services/storm_watch_cache.json`, `services/storm_watch_wn3_cache.json`, and `services/port_klang_tide_cache.json` are auto-generated runtime caches; all are `.gitignore`d and never committed.
+   - `services/storm_watch_cache.json`, `services/storm_watch_wn3_cache.json`, `services/port_klang_tide_cache.json`, and `services/selangor_hotspots_terrain.npz` are auto-generated runtime caches; all are `.gitignore`d and never committed.
 
 ---
 

@@ -44,6 +44,7 @@ DEM_CONTROL_SCRIPT = Path(__file__).with_name('dem_control.js')
 STORM_WATCH_SCRIPT = Path(__file__).with_name('storm_watch_ui.js')
 LIVE_RUNOFF_SCRIPT = Path(__file__).with_name('live_runoff_ui.js')
 ROAD_IMPACT_SCRIPT = Path(__file__).with_name('road_impact_ui.js')
+FLOOD_HOTSPOTS_SCRIPT = Path(__file__).with_name('flood_hotspots_ui.js')
 DEM_OVERLAY_PNG = Path(__file__).with_name('selangor_dem_overlay.png')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 FORECAST_MAP = {
@@ -57,7 +58,7 @@ LOCAL_FORECAST_MAP = {
 DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
                          '/api/flood-reports/place', '/api/station-map-action',
                          '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking',
-                         '/api/map-visualize', '/api/flood-forecast', '/api/forecast-accuracy', '/api/storm-watch', '/api/road-impact'}
+                         '/api/map-visualize', '/api/flood-forecast', '/api/forecast-accuracy', '/api/storm-watch', '/api/road-impact', '/api/flood-hotspots'}
 LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
                                              '/api/flood-reports', '/api/x-flood-reports', '/api/pothole-reports'}
 DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
@@ -120,7 +121,7 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None, flood_hotspots=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
@@ -128,6 +129,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.flood_forecaster = flood_forecaster
         self.storm_watch = storm_watch
         self.road_impact = road_impact
+        self.flood_hotspots = flood_hotspots
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -432,6 +434,54 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self.json(forecaster.accuracy_summary(), compress=True)
 
+    def send_hotspots_png(self, query):
+        fh = getattr(self.server, 'flood_hotspots', None)
+        if fh is None or not fh.ready:
+            self.send(503, 'Flood Hotspots overlay unavailable.')
+            return
+        params = parse_qs(query, max_num_fields=4)
+        mode = params.get('mode', ['combined'])[0].strip().lower()
+        if params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes'):
+            fh.refresh_history(force=True)
+        data = fh.get_overlay_png(mode=mode)
+        if not data:
+            self.send(404, 'Flood Hotspots overlay not available.')
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def flood_hotspots_inspect_query(self, query):
+        fh = getattr(self.server, 'flood_hotspots', None)
+        if fh is None or not fh.ready:
+            self.json({'ready': False, 'error': 'Flood Hotspots service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=6)
+        lon, lat = point(params.get('lon', [''])[0], params.get('lat', [''])[0])
+        if lon is None or lat is None:
+            self.json({'ready': True, 'inside': False, 'message': 'Outside Selangor boundary'})
+            return
+        mode = params.get('mode', ['combined'])[0].strip().lower()
+        self.json(fh.inspect_point(lon, lat, mode=mode))
+
+    def flood_hotspots_summary_query(self, query):
+        fh = getattr(self.server, 'flood_hotspots', None)
+        if fh is None or not fh.ready:
+            self.json({'ready': False, 'error': 'Flood Hotspots service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=6)
+        if params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes'):
+            fh.refresh_history(force=True)
+        district = params.get('district', [''])[0].strip() or None
+        self.json(fh.summary(district=district), compress=True)
+
     def live_rain_runoff_query(self, query):
         forecaster = getattr(self.server, 'flood_forecaster', None)
         if forecaster is None:
@@ -621,8 +671,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, LIVE_RUNOFF_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/road-impact.js' and ROAD_IMPACT_SCRIPT.is_file():
             self.send(200, ROAD_IMPACT_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/flood-hotspots.js' and FLOOD_HOTSPOTS_SCRIPT.is_file():
+            self.send(200, FLOOD_HOTSPOTS_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
             self.send_dem_png()
+        elif resource == '/api/flood-hotspots/overlay.png':
+            self.send_hotspots_png(query)
+        elif resource == '/api/flood-hotspots/inspect':
+            self.flood_hotspots_inspect_query(query)
+        elif resource == '/api/flood-hotspots/summary':
+            self.flood_hotspots_summary_query(query)
         elif resource == '/api/elevation':
             self.elevation_query(query)
         elif resource == '/api/simulate-rain':
@@ -677,6 +735,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.storm_watch_query(query)
         elif path == '/api/road-impact':
             self.road_impact_query(query)
+        elif path == '/api/flood-hotspots/overlay.png':
+            self.send_hotspots_png(query)
+        elif path == '/api/flood-hotspots/inspect':
+            self.flood_hotspots_inspect_query(query)
+        elif path == '/api/flood-hotspots/summary':
+            self.flood_hotspots_summary_query(query)
         elif path == '/api/forecast-accuracy':
             self.forecast_accuracy_query()
         elif path == '/map/potholes.geojson':
@@ -864,6 +928,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.json(sw.api_summary(district=raw_district or None))
         elif path == '/api/road-impact':
             self.road_impact_query(query, compact=True)
+        elif path == '/api/flood-hotspots':
+            self.flood_hotspots_summary_query(query)
         elif path == '/api/map-visualize':
             mode = args.get('mode', [''])[0].strip().lower()
             raw_district = args.get('district', [''])[0].strip()
