@@ -1363,8 +1363,126 @@ def _weathernext3_configured():
         return False
 
 
-def _classify_model_agreement(wn3_mm6, aifs_mm6):
-    """Compare Selangor peak 6h rainfall between WeatherNext 3 and ECMWF AIFS ENS."""
+def _eval_piecewise_cdf(x, q0, q10, q50, q90, q99):
+    """Evaluate a right-continuous piecewise-linear CDF F(x) anchored at exact quantiles (q0, q10, q50, q90, q99)."""
+    def _seg(xv, a, b, fa, fb):
+        span = b - a
+        t = np.where(span > 1e-7, np.clip((xv - a) / np.maximum(span, 1e-7), 0.0, 1.0), np.where(xv >= b, 1.0, 0.0))
+        return fa + (fb - fa) * t
+
+    f = np.zeros_like(x, dtype=np.float32)
+    f = np.where(x >= q0, _seg(x, q0, q10, 0.00, 0.10), f)
+    f = np.where(x >= q10, _seg(x, q10, q50, 0.10, 0.50), f)
+    f = np.where(x >= q50, _seg(x, q50, q90, 0.50, 0.90), f)
+    f = np.where(x >= q90, _seg(x, q90, q99, 0.90, 1.00), f)
+    f = np.where(x >= q99, 1.0, f)
+    return f
+
+
+def _mixture_quantiles_grid(w_q10, w_q50, w_q90, a_q10, a_q50, a_q90, w_weight):
+    """Compute true mixture-distribution quantiles (p10, p50, p90) for F_mix(x) = w * F_wn3(x) + (1-w) * F_aifs(x).
+
+    Unlike naive linear quantile averaging (which blurs storm peaks when models disagree on track), solving
+    F_mix(x_p) = p via vectorized bisection preserves realistic p90 tail risk and widens p10-p90 uncertainty
+    whenever WeatherNext 3 and ECMWF AIFS disagree at a grid cell.
+    """
+    ww = float(np.clip(w_weight, 0.0, 1.0))
+    aw = 1.0 - ww
+
+    def _anchors(q10, q50, q90):
+        c10 = np.maximum(0.0, np.asarray(q10, dtype=np.float32))
+        c50 = np.maximum(c10, np.asarray(q50, dtype=np.float32))
+        c90 = np.maximum(c50, np.asarray(q90, dtype=np.float32))
+        c0 = np.maximum(0.0, c10 - 0.35 * (c50 - c10))
+        c99 = np.where(c90 <= 1e-6, 0.0, c90 + np.maximum(0.10, 0.55 * (c90 - c50)))
+        return c0, c10, c50, c90, c99
+
+    w0, w10, w50, w90, w99 = _anchors(w_q10, w_q50, w_q90)
+    a0, a10, a50, a90, a99 = _anchors(a_q10, a_q50, a_q90)
+    hi_init = np.maximum(w99, a99)
+
+    out = []
+    for prob in (0.10, 0.50, 0.90):
+        lo = np.zeros_like(hi_init, dtype=np.float32)
+        hi = hi_init.copy()
+        for _ in range(22):
+            mid = 0.5 * (lo + hi)
+            f_mix = (
+                ww * _eval_piecewise_cdf(mid, w0, w10, w50, w90, w99)
+                + aw * _eval_piecewise_cdf(mid, a0, a10, a50, a90, a99)
+            )
+            hi = np.where(f_mix >= prob, mid, hi)
+            lo = np.where(f_mix < prob, mid, lo)
+        out.append(hi)
+
+    m10 = np.maximum(0.0, out[0])
+    m50 = np.maximum(m10, out[1])
+    m90 = np.maximum(m50, out[2])
+    return m10, m50, m90
+
+
+def _spatial_agreement_metrics(sm_w, sm_a, district_masks, sel_exact_mask, smooth_lats, smooth_lons, wet_thresh=2.5):
+    """Measure peak district, peak separation (km), wet-zone overlap (%), and pattern correlation across Selangor."""
+    def _model_peak(grid):
+        best_val = -1.0
+        best_dist = 'Selangor'
+        best_lon, best_lat = 101.55, 3.12
+        for dname, dlon, dlat in DISTRICT_POINTS:
+            dmask = district_masks.get(dname)
+            if dmask is not None and dmask.any():
+                rs, cs = np.where(dmask)
+                vals = grid[rs, cs]
+                idx = int(np.argmax(vals))
+                v = float(vals[idx])
+                if v > best_val:
+                    best_val = v
+                    best_dist = 'Petaling' if dname == 'Shah Alam / Petaling' else ('KL' if dname == 'Kuala Lumpur' else dname)
+                    best_lon = float(smooth_lons[cs[idx]])
+                    best_lat = float(smooth_lats[rs[idx]])
+            else:
+                v = _bilinear_sample(grid, smooth_lats, smooth_lons, dlat, dlon)
+                if v > best_val:
+                    best_val = v
+                    best_dist = 'Petaling' if dname == 'Shah Alam / Petaling' else ('KL' if dname == 'Kuala Lumpur' else dname)
+                    best_lon, best_lat = dlon, dlat
+        return max(0.0, best_val), best_dist, best_lon, best_lat
+
+    w_val, w_dist, w_lon, w_lat = _model_peak(sm_w)
+    a_val, a_dist, a_lon, a_lat = _model_peak(sm_a)
+
+    cos_l = math.cos(math.radians(0.5 * (w_lat + a_lat)))
+    peak_dist_km = math.hypot((w_lon - a_lon) * 111.32 * cos_l, (w_lat - a_lat) * 110.57)
+
+    overlap_pct = 0.0
+    spatial_r = 0.0
+    if sel_exact_mask is not None and sel_exact_mask.any():
+        wv = sm_w[sel_exact_mask]
+        av = sm_a[sel_exact_mask]
+        w_wet = wv >= wet_thresh
+        a_wet = av >= wet_thresh
+        union = int(np.sum(w_wet | a_wet))
+        inter = int(np.sum(w_wet & a_wet))
+        overlap_pct = (100.0 * inter / union) if union > 0 else 100.0
+        w_std = float(np.std(wv))
+        a_std = float(np.std(av))
+        if w_std > 1e-4 and a_std > 1e-4:
+            spatial_r = float(np.corrcoef(wv, av)[0, 1])
+
+    same_loc = (w_dist == a_dist) or (peak_dist_km <= 28.0) or (overlap_pct >= 40.0) or (spatial_r >= 0.50)
+    return {
+        'wn3_mm': round(w_val, 1),
+        'aifs_mm': round(a_val, 1),
+        'wn3_district': w_dist,
+        'aifs_district': a_dist,
+        'peak_dist_km': round(peak_dist_km, 1),
+        'overlap_pct': int(round(overlap_pct)),
+        'spatial_r': round(spatial_r, 2),
+        'same_location': bool(same_loc),
+    }
+
+
+def _classify_model_agreement(wn3_mm6, aifs_mm6, same_location=True):
+    """Compare Selangor peak 6h rainfall intensity AND spatial location between WeatherNext 3 and ECMWF AIFS ENS."""
     w = float(wn3_mm6 or 0.0)
     a = float(aifs_mm6 or 0.0)
     hi = max(w, a)
@@ -1373,11 +1491,11 @@ def _classify_model_agreement(wn3_mm6, aifs_mm6):
     abs_diff = abs(diff)
     if hi < 2.5:
         return 'agree_dry', 'Both models agree · Dry / Trace'
-    # Avoid calling tiny boundary differences (e.g. 2.8 vs 2.2 mm/6h) a model split!
-    if abs_diff <= 1.8:
-        return 'agree_rain', 'Both models agree · Light Rain' if hi < 7.0 else 'Both models agree · Rain'
-    if lo >= 2.0 and abs_diff <= max(4.0, 0.45 * hi):
-        return 'agree_rain', 'Both models agree · Rain'
+    intensity_agrees = (abs_diff <= 1.8) or (lo >= 2.0 and abs_diff <= max(4.0, 0.45 * hi))
+    if intensity_agrees:
+        if same_location:
+            return 'agree_rain', 'Both models agree · Same area'
+        return 'agree_diff_loc', 'Both expect rain · Locations differ'
     if diff > 0:
         return 'split_wn3', 'Models split · WeatherNext 3 wetter'
     return 'split_aifs', 'Models split · ECMWF AIFS wetter'
@@ -1483,9 +1601,9 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
         a_u = _regrid_bilinear(np.asarray(ast['u'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
         a_v = _regrid_bilinear(np.asarray(ast['v'], dtype=np.float32), a_lats, a_lons, w_lats, w_lons)
 
-        c_p10 = w_wn3 * w_p10 + w_aifs * a_p10
-        c_p50 = w_wn3 * w_p50 + w_aifs * a_p50
-        c_p90 = w_wn3 * w_p90 + w_aifs * a_p90
+        # True Mixture-Distribution Quantiles (BMA mixture CDF: w_wn3 * F_wn3 + w_aifs * F_aifs)
+        # Preserves local p90 worst-case storm peaks and widens p10-p90 spread when models disagree on track.
+        c_p10, c_p50, c_p90 = _mixture_quantiles_grid(w_p10, w_p50, w_p90, a_p10, a_p50, a_p90, w_wn3)
         c_mean = w_wn3 * w_mean + w_aifs * a_mean
         c_ag_m = (wn3_m * w_ag_m + aifs_m * a_ag_m) / float(total_m)
         c_ag_h = (wn3_m * w_ag_h + aifs_m * a_ag_h) / float(total_m)
@@ -1499,24 +1617,18 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
         sm_ag_m = _upsample_bilinear(c_ag_m, factor=factor)
         sm_ag_h = _upsample_bilinear(c_ag_h, factor=factor)
 
-        # Individual-model Selangor peaks on the exact same Selangor mask for honest side-by-side comparison.
+        # Individual-model Selangor peaks & spatial overlap on the exact same Selangor mask for honest comparison.
         sm_w50 = _upsample_bilinear(w_p50, factor=factor)
         sm_a50 = _upsample_bilinear(a_p50, factor=factor)
         sm_w90 = _upsample_bilinear(w_p90, factor=factor)
         sm_a90 = _upsample_bilinear(a_p90, factor=factor)
-        if sel_exact_mask.any():
-            wn3_sel_p50 = float(np.max(sm_w50[sel_exact_mask]))
-            aifs_sel_p50 = float(np.max(sm_a50[sel_exact_mask]))
-            wn3_sel_p90 = float(np.max(sm_w90[sel_exact_mask]))
-            aifs_sel_p90 = float(np.max(sm_a90[sel_exact_mask]))
-        else:
-            wn3_sel_p50 = float(np.max(sm_w50))
-            aifs_sel_p50 = float(np.max(sm_a50))
-            wn3_sel_p90 = float(np.max(sm_w90))
-            aifs_sel_p90 = float(np.max(sm_a90))
+        sp50 = _spatial_agreement_metrics(sm_w50, sm_a50, district_masks, sel_exact_mask, smooth_lats, smooth_lons, wet_thresh=2.5)
+        sp90 = _spatial_agreement_metrics(sm_w90, sm_a90, district_masks, sel_exact_mask, smooth_lats, smooth_lons, wet_thresh=5.0)
+        wn3_sel_p50, aifs_sel_p50 = sp50['wn3_mm'], sp50['aifs_mm']
+        wn3_sel_p90, aifs_sel_p90 = sp90['wn3_mm'], sp90['aifs_mm']
 
-        p50_ag_st, p50_ag_lbl = _classify_model_agreement(wn3_sel_p50, aifs_sel_p50)
-        p90_ag_st, p90_ag_lbl = _classify_model_agreement(wn3_sel_p90, aifs_sel_p90)
+        p50_ag_st, p50_ag_lbl = _classify_model_agreement(wn3_sel_p50, aifs_sel_p50, same_location=sp50['same_location'])
+        p90_ag_st, p90_ag_lbl = _classify_model_agreement(wn3_sel_p90, aifs_sel_p90, same_location=sp90['same_location'])
 
         district_stats = []
         for dname, dlon, dlat in DISTRICT_POINTS:
@@ -1620,10 +1732,19 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
             'agree_mod_pct': peak_p50_d['agree_mod_pct'],
             'agree_heavy_pct': peak_p90_d['agree_heavy_pct'],
             'model_compare': {
+                'method': 'mixture_cdf',
                 'wn3_p50_mm_6h': round(wn3_sel_p50, 1),
                 'aifs_p50_mm_6h': round(aifs_sel_p50, 1),
                 'wn3_p90_mm_6h': round(wn3_sel_p90, 1),
                 'aifs_p90_mm_6h': round(aifs_sel_p90, 1),
+                'wn3_p50_district': sp50['wn3_district'],
+                'aifs_p50_district': sp50['aifs_district'],
+                'wn3_p90_district': sp90['wn3_district'],
+                'aifs_p90_district': sp90['aifs_district'],
+                'p50_peak_dist_km': sp50['peak_dist_km'],
+                'p90_peak_dist_km': sp90['peak_dist_km'],
+                'p50_overlap_pct': sp50['overlap_pct'],
+                'p90_overlap_pct': sp90['overlap_pct'],
                 'w_wn3_pct': int(round(w_wn3 * 100)),
                 'w_aifs_pct': int(round(w_aifs * 100)),
                 'p50_status': p50_ag_st,
@@ -2039,7 +2160,9 @@ class StormWatchService:
                 'ensemble_agreement_pct': peak_p50_step['agree_mod_pct'],
                 'model_agreement': (peak_p50_step.get('model_compare') or {}).get('p50_label'),
                 'wn3_mm_6h': (peak_p50_step.get('model_compare') or {}).get('wn3_p50_mm_6h'),
+                'wn3_district': (peak_p50_step.get('model_compare') or {}).get('wn3_p50_district'),
                 'aifs_mm_6h': (peak_p50_step.get('model_compare') or {}).get('aifs_p50_mm_6h'),
+                'aifs_district': (peak_p50_step.get('model_compare') or {}).get('aifs_p50_district'),
             },
             'peak_worst_case_p90': {
                 'time': peak_p90_step['valid_myt'],
@@ -2051,7 +2174,9 @@ class StormWatchService:
                 'ensemble_heavy_agreement_pct': peak_p90_step['agree_heavy_pct'],
                 'model_agreement': (peak_p90_step.get('model_compare') or {}).get('p90_label'),
                 'wn3_mm_6h': (peak_p90_step.get('model_compare') or {}).get('wn3_p90_mm_6h'),
+                'wn3_district': (peak_p90_step.get('model_compare') or {}).get('wn3_p90_district'),
                 'aifs_mm_6h': (peak_p90_step.get('model_compare') or {}).get('aifs_p90_mm_6h'),
+                'aifs_district': (peak_p90_step.get('model_compare') or {}).get('aifs_p90_district'),
             },
             'next_48h_steps': [
                 {

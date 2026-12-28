@@ -224,6 +224,11 @@
       border: 1px solid rgba(52, 211, 153, 0.45);
       color: #6ee7b7;
     }
+    .sw-agree-loc {
+      background: rgba(56, 189, 248, 0.16);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+    }
     .sw-agree-split {
       background: rgba(245, 158, 11, 0.18);
       border: 1px solid rgba(251, 191, 36, 0.45);
@@ -672,9 +677,16 @@
     const unitLbl = is1h ? 'mm/hr' : 'mm/6h';
     const gridLbl = is1h ? '~10 km' : (data.provider === 'combined' ? 'blended 0.1°+0.25°' : '~25 km');
     const mc = data.provider === 'combined' ? t.model_compare : null;
-    const mcLine = mc
-      ? `<div style="color:#a5b4fc;font-size:10px;">${scenario === 'p90' ? mc.p90_label : mc.p50_label} · WN3 ${(scenario === 'p90' ? mc.wn3_p90_mm_6h : mc.wn3_p50_mm_6h).toFixed(1)} vs AIFS ${(scenario === 'p90' ? mc.aifs_p90_mm_6h : mc.aifs_p50_mm_6h).toFixed(1)} mm/6h</div>`
-      : '';
+    let mcLine = '';
+    if (mc) {
+      const mLbl = scenario === 'p90' ? mc.p90_label : mc.p50_label;
+      const wv = (scenario === 'p90' ? mc.wn3_p90_mm_6h : mc.wn3_p50_mm_6h).toFixed(1);
+      const av = (scenario === 'p90' ? mc.aifs_p90_mm_6h : mc.aifs_p50_mm_6h).toFixed(1);
+      const wd = scenario === 'p90' ? mc.wn3_p90_district : mc.wn3_p50_district;
+      const ad = scenario === 'p90' ? mc.aifs_p90_district : mc.aifs_p50_district;
+      const locBit = wd && ad ? ` · WN3 ${wd} ${wv} vs AIFS ${ad} ${av} mm/6h` : ` · WN3 ${wv} vs AIFS ${av} mm/6h`;
+      mcLine = `<div style="color:#a5b4fc;font-size:10px;">${mLbl}${locBit}</div>`;
+    }
 
     tip.innerHTML =
       `<div class="sw-tip-head">` +
@@ -1100,12 +1112,18 @@
       const lbl = scenario === 'p90' ? mc.p90_label : mc.p50_label;
       const wv = scenario === 'p90' ? mc.wn3_p90_mm_6h : mc.wn3_p50_mm_6h;
       const av = scenario === 'p90' ? mc.aifs_p90_mm_6h : mc.aifs_p50_mm_6h;
+      const wd = scenario === 'p90' ? mc.wn3_p90_district : mc.wn3_p50_district;
+      const ad = scenario === 'p90' ? mc.aifs_p90_district : mc.aifs_p50_district;
       const isOk = st === 'agree_dry' || st === 'agree_rain';
-      const icon = isOk ? '✓' : '⚠';
+      const isDiffLoc = st === 'agree_diff_loc';
+      const cls = isOk ? 'sw-agree-ok' : (isDiffLoc ? 'sw-agree-loc' : 'sw-agree-split');
+      const icon = isOk ? '✓' : (isDiffLoc ? '↔' : '⚠');
+      const wTxt = wd && st !== 'agree_dry' ? `WN3 ${wd} ${wv.toFixed(1)}` : `WN3 ${wv.toFixed(1)}`;
+      const aTxt = ad && st !== 'agree_dry' ? `AIFS ${ad} ${av.toFixed(1)}` : `AIFS ${av.toFixed(1)}`;
       modelCompareHtml =
         `<div class="sw-agree-row">` +
-        `<span class="sw-agree-badge ${isOk ? 'sw-agree-ok' : 'sw-agree-split'}">${icon} ${lbl}</span>` +
-        `<span style="color:#94a3b8;">WN3 ${wv.toFixed(1)} · AIFS ${av.toFixed(1)} mm/6h (${mc.w_wn3_pct}/${mc.w_aifs_pct})</span>` +
+        `<span class="sw-agree-badge ${cls}">${icon} ${lbl}</span>` +
+        `<span style="color:#94a3b8;">${wTxt} · ${aTxt} mm/6h (${mc.w_wn3_pct}/${mc.w_aifs_pct} mixture)</span>` +
         `</div>`;
     }
 

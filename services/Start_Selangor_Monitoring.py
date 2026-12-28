@@ -84,8 +84,8 @@ def main():
                 print(f'Full GeoLibre dashboard: {base}/full/', flush=True)
             print(f'Social Media News (X): {x_collector.status}', flush=True)
             print(f'Pothole Monitoring: {pothole_collector.status}', flush=True)
-            print('Flood Risk Forecast (1-6h): Experimental hybrid nowcast active (pure JPS telemetry + pooled ML).', flush=True)
-            print('Storm Watch (48h AI Ensemble): ECMWF AIFS ENS (51 members via dynamical.org) + METMalaysia warnings.', flush=True)
+            print('Flood Risk Forecast (1-6h): Experimental hybrid nowcast active (pure JPS telemetry + tide-aware ML).', flush=True)
+            print('Storm Watch (48h AI Ensemble): Combined WeatherNext 3 (64) + ECMWF AIFS (51) = 115 members (BMA mixture) + METMalaysia warnings.', flush=True)
             if road_impact.ready:
                 c = road_impact.counts
                 print(f"Road & Facility Exposure (OSM + 30m DEM): Loaded {c['roads']} roads, {c['hospitals']} hospitals, {c['bomba']} Bomba, {c['shelters']} PPS sites.", flush=True)
