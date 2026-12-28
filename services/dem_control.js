@@ -15,7 +15,6 @@
   const style = document.createElement('style');
   style.id = 'selangor-dem-style';
   style.textContent = `
-    #selangor-hermes,
     #selangor-pothole-ui,
     #selangor-dem-ui {
       bottom: max(2.25rem, env(safe-area-inset-bottom)) !important;
@@ -60,8 +59,8 @@
     }
     #selangor-dem-legend {
       position: fixed;
-      right: max(1rem, env(safe-area-inset-right));
-      bottom: max(4.9rem, calc(env(safe-area-inset-bottom) + 4.9rem));
+      right: min(25.8rem, calc(100vw - 23rem));
+      bottom: max(5.9rem, calc(env(safe-area-inset-bottom) + 5.9rem));
       z-index: 997;
       width: min(21.5rem, calc(100vw - 2rem));
       padding: 8px 10px;
@@ -76,6 +75,9 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+    }
+    @media (max-width: 960px) {
+      #selangor-dem-legend { right: max(1rem, env(safe-area-inset-right)); }
     }
     #selangor-dem-legend[hidden] { display: none !important; }
     .dem-head {
@@ -375,15 +377,38 @@
     }
   });
 
-  // Keep elevation legend neatly above Ask Hermes (or to the left of open Ask Hermes chat).
-  // Button alignment itself is handled by the unified centered #selangor-main-dock.
+  // Keep elevation legend neatly above the dock and strictly to the left of JPS station monitoring
+  // (and Ask Hermes / Reports & News if open).
   function layoutBottomDock() {
     const edgeRight = 14;
-    const hermes = document.getElementById('selangor-hermes');
-    const hermesAside = hermes?.querySelector('aside');
-    const chatOpen = Boolean(hermesAside && !hermesAside.hidden);
-    const chatW = hermesAside?.getBoundingClientRect().width || 320;
-    legend.style.right = chatOpen ? `${Math.round(edgeRight + chatW + 10)}px` : `${edgeRight}px`;
+    let minLeft = window.innerWidth - edgeRight;
+
+    const jps = document.querySelector('.selangor-jps-panel');
+    if (jps) {
+      const jr = jps.getBoundingClientRect();
+      if (jr.width > 40 && jr.height > 120) {
+        minLeft = Math.min(minLeft, jr.left - 12);
+      }
+    }
+
+    const hermesAside = document.querySelector('#selangor-hermes aside');
+    if (hermesAside && !hermesAside.hidden) {
+      const hr = hermesAside.getBoundingClientRect();
+      if (hr.width > 40) minLeft = Math.min(minLeft, hr.left - 12);
+    }
+
+    const repCard = document.getElementById('selangor-reports-card');
+    if (repCard && !repCard.hidden) {
+      const rr = repCard.getBoundingClientRect();
+      if (rr.width > 40 && rr.right > window.innerWidth * 0.45) {
+        minLeft = Math.min(minLeft, rr.left - 12);
+      }
+    }
+
+    const desiredRight = Math.max(edgeRight, Math.round(window.innerWidth - minLeft));
+    const legendW = legend.getBoundingClientRect().width || 276;
+    const maxRight = Math.max(edgeRight, Math.round(window.innerWidth - legendW - 12));
+    legend.style.right = `${Math.min(desiredRight, maxRight)}px`;
   }
 
   window.addEventListener('resize', layoutBottomDock);

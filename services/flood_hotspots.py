@@ -452,6 +452,7 @@ class FloodHotspotsService:
             self.combined_grid = self.terrain['terrain_score'].copy()
             self.ready = True
             self.refresh_history(force=True)
+            threading.Thread(target=self.get_overlay_png, args=('combined',), name='hotspots-prewarm', daemon=True).start()
         except Exception as exc:
             self.error = f'{type(exc).__name__}: {exc}'
 

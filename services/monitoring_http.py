@@ -45,6 +45,7 @@ STORM_WATCH_SCRIPT = Path(__file__).with_name('storm_watch_ui.js')
 LIVE_RUNOFF_SCRIPT = Path(__file__).with_name('live_runoff_ui.js')
 ROAD_IMPACT_SCRIPT = Path(__file__).with_name('road_impact_ui.js')
 FLOOD_HOTSPOTS_SCRIPT = Path(__file__).with_name('flood_hotspots_ui.js')
+STORM_REPLAY_SCRIPT = Path(__file__).with_name('storm_replay_ui.js')
 DEM_OVERLAY_PNG = Path(__file__).with_name('selangor_dem_overlay.png')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 FORECAST_MAP = {
@@ -121,7 +122,7 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None, flood_hotspots=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None, flood_hotspots=None, storm_replay=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
@@ -130,6 +131,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.storm_watch = storm_watch
         self.road_impact = road_impact
         self.flood_hotspots = flood_hotspots
+        self.storm_replay = storm_replay
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -516,6 +518,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
         district = params.get('district', [''])[0].strip() or None
         self.json(fh.summary(district=district), compress=True)
 
+    def storm_replay_catalog_query(self, query):
+        sr = getattr(self.server, 'storm_replay', None)
+        if sr is None:
+            self.json({'ready': False, 'error': 'Storm Replay service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=4)
+        force = params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+        self.json(sr.catalog(force=force), compress=True)
+
+    def storm_replay_frames_query(self, query):
+        sr = getattr(self.server, 'storm_replay', None)
+        if sr is None:
+            self.json({'ready': False, 'error': 'Storm Replay service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=8)
+        mode = params.get('mode', ['storm'])[0].strip().lower()
+        storm_id = params.get('storm', [''])[0].strip() or None
+        start_iso = params.get('start', [''])[0].strip() or None
+        end_iso = params.get('end', [''])[0].strip() or None
+        self.json(sr.build_replay(mode=mode, start_iso=start_iso, end_iso=end_iso, storm_id=storm_id), compress=True)
+
     def live_rain_runoff_query(self, query):
         forecaster = getattr(self.server, 'flood_forecaster', None)
         if forecaster is None:
@@ -707,6 +730,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, ROAD_IMPACT_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/flood-hotspots.js' and FLOOD_HOTSPOTS_SCRIPT.is_file():
             self.send(200, FLOOD_HOTSPOTS_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/storm-replay.js' and STORM_REPLAY_SCRIPT.is_file():
+            self.send(200, STORM_REPLAY_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
             self.send_dem_png()
         elif resource == '/api/flood-hotspots/overlay.png':
@@ -715,6 +740,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.flood_hotspots_inspect_query(query)
         elif resource == '/api/flood-hotspots/summary':
             self.flood_hotspots_summary_query(query)
+        elif resource == '/api/storm-replay/catalog':
+            self.storm_replay_catalog_query(query)
+        elif resource == '/api/storm-replay/frames':
+            self.storm_replay_frames_query(query)
         elif resource == '/api/elevation':
             self.elevation_query(query)
         elif resource == '/api/simulate-rain':
@@ -775,6 +804,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.flood_hotspots_inspect_query(query)
         elif path == '/api/flood-hotspots/summary':
             self.flood_hotspots_summary_query(query)
+        elif path == '/api/storm-replay/catalog':
+            self.storm_replay_catalog_query(query)
+        elif path == '/api/storm-replay/frames':
+            self.storm_replay_frames_query(query)
         elif path == '/api/forecast-accuracy':
             self.forecast_accuracy_query()
         elif path == '/map/potholes.geojson':

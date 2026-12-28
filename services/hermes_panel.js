@@ -877,9 +877,12 @@
     }
 
     function activeArchiveKinds() {
-      const panelEl = document.querySelector('.selangor-jps-panel');
-      if (!panelEl) return { news: false, social: false, potholes: false };
-      const btns = Array.from(panelEl.querySelectorAll('.jps-layer-buttons button'));
+      const scope = document.getElementById('selangor-reports-card') || document.querySelector('.selangor-jps-panel');
+      const btns = [
+        ...Array.from(document.querySelectorAll('#selangor-reports-card [data-rep-layers] button')),
+        ...Array.from(document.querySelectorAll('.selangor-jps-panel .jps-layer-buttons button')),
+      ];
+      if (!scope && !btns.length) return { news: false, social: false, potholes: false };
       const isOn = (label) => {
         const b = btns.find((el) => el.textContent.trim().toLowerCase() === label.toLowerCase());
         return b?.getAttribute('aria-pressed') === 'true';
@@ -987,31 +990,47 @@
     }
 
     function mountArchiveToggle() {
+      const repCard = document.getElementById('selangor-reports-card');
+      const repSlot = repCard?.querySelector('[data-rep-archive-slot]');
+      const repLayers = repCard?.querySelector('[data-rep-layers]');
       const panelEl = document.querySelector('.selangor-jps-panel');
       const btnBar = panelEl?.querySelector('.jps-layer-buttons');
-      if (!btnBar || panelEl.querySelector('.jps-archive-wrap')) return;
-      const wrap = document.createElement('div');
-      wrap.className = 'jps-archive-wrap';
-      wrap.innerHTML = `
-        <label title="Show older archived (>7d news/X, >14d potholes) reports in purple alongside active layers">
-          <input type="checkbox" data-jps-archive-chk>
-          <span>Include archived history (&gt;7d / &gt;14d)</span>
-        </label>
-        <div class="jps-archive-note" data-jps-archive-note hidden></div>
-      `;
-      const anchor = panelEl.querySelector('.jps-news-controls') || btnBar;
-      anchor.after(wrap);
-      const chk = wrap.querySelector('[data-jps-archive-chk]');
-      archNoteEl = wrap.querySelector('[data-jps-archive-note]');
-      chk.addEventListener('change', () => {
-        archEnabled = Boolean(chk.checked);
-        void syncArchivedOverlay(true);
-      });
-      // Re-sync ONLY when Flood news, Social Media News, or Potholes actually changes on/off state.
-      const obs = new MutationObserver(() => {
-        if (archEnabled) void syncArchivedOverlay(false);
-      });
-      obs.observe(btnBar, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+      if (!repSlot && !btnBar) return;
+
+      let wrap = document.querySelector('.jps-archive-wrap');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'jps-archive-wrap';
+        wrap.innerHTML = `
+          <label title="Show older archived (>7d news/X, >14d potholes) reports in purple alongside active layers">
+            <input type="checkbox" data-jps-archive-chk>
+            <span>Include archived history (&gt;7d / &gt;14d)</span>
+          </label>
+          <div class="jps-archive-note" data-jps-archive-note hidden></div>
+        `;
+        const chk = wrap.querySelector('[data-jps-archive-chk]');
+        archNoteEl = wrap.querySelector('[data-jps-archive-note]');
+        chk.addEventListener('change', () => {
+          archEnabled = Boolean(chk.checked);
+          void syncArchivedOverlay(true);
+        });
+      }
+      if (repSlot && wrap.parentElement !== repSlot) {
+        repSlot.appendChild(wrap);
+      } else if (!repSlot && btnBar && !wrap.parentElement) {
+        const anchor = panelEl.querySelector('.jps-news-controls') || btnBar;
+        anchor.after(wrap);
+      }
+      // Observe aria-pressed changes on whichever container holds the report buttons (deduplicated via dataset flag).
+      for (const target of [repLayers, btnBar]) {
+        if (target && !target.dataset.archObsBound) {
+          target.dataset.archObsBound = '1';
+          const obs = new MutationObserver(() => {
+            if (archEnabled) void syncArchivedOverlay(false);
+          });
+          obs.observe(target, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+        }
+      }
     }
 
     const panelObs = new MutationObserver(() => mountArchiveToggle());

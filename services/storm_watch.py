@@ -1373,7 +1373,10 @@ def _classify_model_agreement(wn3_mm6, aifs_mm6):
     abs_diff = abs(diff)
     if hi < 2.5:
         return 'agree_dry', 'Both models agree · Dry / Trace'
-    if lo >= 2.5 and abs_diff <= max(4.0, 0.45 * hi):
+    # Avoid calling tiny boundary differences (e.g. 2.8 vs 2.2 mm/6h) a model split!
+    if abs_diff <= 1.8:
+        return 'agree_rain', 'Both models agree · Light Rain' if hi < 7.0 else 'Both models agree · Rain'
+    if lo >= 2.0 and abs_diff <= max(4.0, 0.45 * hi):
         return 'agree_rain', 'Both models agree · Rain'
     if diff > 0:
         return 'split_wn3', 'Models split · WeatherNext 3 wetter'
