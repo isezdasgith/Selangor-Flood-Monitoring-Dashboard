@@ -188,10 +188,12 @@
       const district = focus[1].replace(/_/g, ' ').toUpperCase();
       const layers = focus[2].split(',').filter(Boolean);
       const areaLabel = district === 'ALL' ? 'Selangor' : district.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
-      if (layers.length === 1 && layers[0].toLowerCase() === 'potholes') {
+      if (layers.length === 1 && ['potholes', 'news', 'social'].includes(layers[0].toLowerCase())) {
+        const kind = layers[0].toLowerCase();
+        const kindLbl = kind === 'potholes' ? 'potholes' : (kind === 'news' ? 'flood news' : 'X social flood posts');
         return {
-          spec: { type: 'potholes', district, includeHistorical: true },
-          label: `Visualize on map · All potholes incl. historical${district === 'ALL' ? '' : ` · ${areaLabel}`}`,
+          spec: { type: 'archive', kind, district, includeHistorical: true },
+          label: `Visualize on map · All ${kindLbl} incl. historical${district === 'ALL' ? '' : ` · ${areaLabel}`}`,
         };
       }
       return {
@@ -218,26 +220,33 @@
         label: `Visualize on map · Flood forecast (${hLabel}${areaLabel})`,
       };
     }
-    const potholes = /^\[\[viz:potholes:([A-Z_]{2,40}):(all|recent)\]\]$/i.exec(token);
-    if (potholes) {
-      const district = potholes[1].replace(/_/g, ' ').toUpperCase();
-      const includeHistorical = potholes[2].toLowerCase() === 'all';
+    const archive = /^\[\[viz:(potholes|news|social):([A-Z_]{2,40}):(all|recent)\]\]$/i.exec(token);
+    if (archive) {
+      const kind = archive[1].toLowerCase();
+      const district = archive[2].replace(/_/g, ' ').toUpperCase();
+      const includeHistorical = archive[3].toLowerCase() === 'all';
       const areaLabel = district === 'ALL' ? '' : ` · ${district.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase())}`;
+      const kindLbl = kind === 'potholes' ? 'potholes' : (kind === 'news' ? 'flood news' : 'X social flood posts');
+      const winLbl = kind === 'potholes' ? '14d' : '7d';
       return {
-        spec: { type: 'potholes', district, includeHistorical },
+        spec: { type: 'archive', kind, district, includeHistorical },
         label: includeHistorical
-          ? `Visualize on map · All potholes incl. historical${areaLabel}`
-          : `Visualize on map · Recent potholes 14d${areaLabel}`,
+          ? `Visualize on map · All ${kindLbl} incl. historical${areaLabel}`
+          : `Visualize on map · Recent ${kindLbl} ${winLbl}${areaLabel}`,
       };
     }
     return null;
   }
 
   const HP_SRC_ID = 'selangor-hermes-potholes-src';
+  const HP_AREA_SRC_ID = 'selangor-hermes-areas-src';
+  const HP_AREA_FILL_ID = 'selangor-hermes-areas-fill';
+  const HP_AREA_LINE_ID = 'selangor-hermes-areas-line';
   const HP_HALO_ID = 'selangor-hermes-potholes-halo';
   const HP_DOT_ID = 'selangor-hermes-potholes-dots';
   let hpPopupEl = null;
   let hpClickBoundMap = null;
+  let hpActiveKind = 'potholes';
 
   function ensureHpPopup() {
     if (hpPopupEl && document.contains(hpPopupEl)) return hpPopupEl;
@@ -249,7 +258,7 @@
         #selangor-hermes-pothole-popup {
           position: fixed;
           z-index: 1006;
-          max-width: 19rem;
+          max-width: 19.5rem;
           padding: 9px 11px;
           border-radius: 10px;
           border: 1px solid rgba(168, 85, 247, 0.55);
@@ -292,10 +301,12 @@
     const map = window.__selangorDashboardViz?.getMap?.();
     if (!map) return;
     try {
-      for (const lid of [HP_DOT_ID, HP_HALO_ID]) {
+      for (const lid of [HP_DOT_ID, HP_HALO_ID, HP_AREA_LINE_ID, HP_AREA_FILL_ID]) {
         if (map.getLayer?.(lid)) map.removeLayer(lid);
       }
-      if (map.getSource?.(HP_SRC_ID)) map.removeSource(HP_SRC_ID);
+      for (const sid of [HP_SRC_ID, HP_AREA_SRC_ID]) {
+        if (map.getSource?.(sid)) map.removeSource(sid);
+      }
     } catch {}
   }
 
@@ -303,17 +314,30 @@
     const el = ensureHpPopup();
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const isHist = props.is_historical === true || props.is_historical === 'true';
+    const kind = props._archive_kind || hpActiveKind;
     const badgeCls = isHist ? 'hp-hist' : 'hp-recent';
-    const badgeTxt = isHist ? 'Historical (>14d archived)' : 'Recent (≤14d)';
-    const link = props['View photo or post'];
-    const conf = props['AI confidence'] ? ` · AI ${esc(props['AI confidence'])}` : '';
+    const badgeTxt = props['Archive status'] || (isHist ? 'Historical (archived)' : 'Recent');
+    const link = props['View photo or post'] || props['Read latest report'];
+    const linkTxt = kind === 'potholes' ? 'View photo or post ↗' : 'Read latest report ↗';
+    let sub1 = '';
+    let sub2 = '';
+    if (kind === 'potholes') {
+      const conf = props['AI confidence'] ? ` · AI ${esc(props['AI confidence'])}` : '';
+      sub1 = `${esc(props.District || 'Selangor')} · <strong>${esc(props.Severity || 'Unverified')}</strong> (${esc(props.Verification || 'Unverified')}${conf})`;
+      sub2 = `${esc(props['Reported (MYT)'] || '')} (${esc(props['Report age'] || '')}) · ${esc(props.Source || '')}`;
+    } else {
+      const cnt = props.Reports ? ` · ${esc(props.Reports)} report${Number(props.Reports) === 1 ? '' : 's'}` : '';
+      const lang = props.Language ? ` · ${esc(props.Language)}` : '';
+      sub1 = `${esc(props.Alert || 'Reported flooding')}${cnt}`;
+      sub2 = `${esc(props['Published (MYT)'] || '')} (${esc(props['News age'] || '')}) · ${esc(props.Sources || '')}${lang}`;
+    }
     el.innerHTML =
-      `<div class="hp-head"><strong>${esc(props.Location || 'Reported pothole')}</strong><button type="button" class="hp-close" aria-label="Close">×</button></div>` +
-      `<span class="hp-pill ${badgeCls}">${badgeTxt}</span>` +
-      `<div style="color:#cbd5e1;">${esc(props.District || 'Selangor')} · <strong>${esc(props.Severity || 'Unverified')}</strong> (${esc(props.Verification || 'Unverified')}${conf})</div>` +
-      `<div style="color:#94a3b8;font-size:10px;">${esc(props['Reported (MYT)'] || '')} (${esc(props['Report age'] || '')}) · ${esc(props.Source || '')}</div>` +
+      `<div class="hp-head"><strong>${esc(props.Location || 'Selangor')}</strong><button type="button" class="hp-close" aria-label="Close">×</button></div>` +
+      `<span class="hp-pill ${badgeCls}">${esc(badgeTxt)}</span>` +
+      `<div style="color:#cbd5e1;">${sub1}</div>` +
+      `<div style="color:#94a3b8;font-size:10px;">${sub2}</div>` +
       (props.Headline ? `<div style="margin-top:4px;color:#e2e8f0;">${esc(props.Headline)}</div>` : '') +
-      (link ? `<div style="margin-top:4px;"><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">View photo or post ↗</a></div>` : '');
+      (link ? `<div style="margin-top:4px;"><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${linkTxt}</a></div>` : '');
     el.hidden = false;
     el.querySelector('.hp-close')?.addEventListener('click', () => { el.hidden = true; });
     const sx = (canvasRect?.left || 0) + pointPx.x;
@@ -324,7 +348,23 @@
     el.style.top = `${Math.round(Math.max(10, Math.min(window.innerHeight - h - 10, sy - h - 14)))}px`;
   }
 
-  async function showHermesPotholesOnMap(spec) {
+  function _extendBoundsFromGeom(geom, box) {
+    if (!geom) return;
+    const walk = (arr) => {
+      if (!Array.isArray(arr) || !arr.length) return;
+      if (typeof arr[0] === 'number' && typeof arr[1] === 'number') {
+        if (arr[0] < box[0]) box[0] = arr[0];
+        if (arr[1] < box[1]) box[1] = arr[1];
+        if (arr[0] > box[2]) box[2] = arr[0];
+        if (arr[1] > box[3]) box[3] = arr[1];
+        return;
+      }
+      for (const child of arr) walk(child);
+    };
+    walk(geom.coordinates);
+  }
+
+  async function showHermesArchiveOnMap(spec) {
     const map = window.__selangorDashboardViz?.getMap?.();
     if (!map) {
       status.textContent = 'The map is still loading. Try Visualize on map again shortly.';
@@ -332,22 +372,37 @@
     }
     window.__selangorDashboardViz?.clear?.();
     clearHermesPotholesOverlay();
+    const kind = spec.kind || 'potholes';
+    hpActiveKind = kind;
     const qs = new URLSearchParams();
     if (spec.includeHistorical) qs.set('historical', '1');
     if (spec.district && spec.district !== 'ALL') qs.set('district', spec.district);
-    status.textContent = 'Loading pothole locations onto the map…';
+    const qstr = qs.toString() ? `?${qs.toString()}` : '';
+    const kindLbl = kind === 'potholes' ? 'potholes' : (kind === 'news' ? 'flood news reports' : 'X social flood reports');
+    const winDays = kind === 'potholes' ? '14d' : '7d';
+    status.textContent = `Loading ${kindLbl} onto the map…`;
     try {
-      const res = await fetch(`/full/potholes.geojson?${qs.toString()}`, { cache: 'no-store' });
-      const fc = await res.json();
-      const rawFeats = Array.isArray(fc?.features) ? fc.features : [];
-      if (!rawFeats.length) {
-        status.textContent = 'No saved pothole locations matched that filter.';
+      const pinUrl = kind === 'potholes'
+        ? `/full/potholes.geojson${qstr}`
+        : (kind === 'news' ? `/full/flood-news.geojson${qstr}` : `/full/x-flood.geojson${qstr}`);
+      const areaUrl = kind === 'potholes'
+        ? null
+        : (kind === 'news' ? `/full/flood-news-areas.geojson${qstr}` : `/full/x-flood-areas.geojson${qstr}`);
+      const [pinFc, areaFc] = await Promise.all([
+        fetch(pinUrl, { cache: 'no-store' }).then((r) => r.json()),
+        areaUrl ? fetch(areaUrl, { cache: 'no-store' }).then((r) => r.json()) : Promise.resolve(null),
+      ]);
+      const rawPins = Array.isArray(pinFc?.features) ? pinFc.features : [];
+      const rawAreas = Array.isArray(areaFc?.features) ? areaFc.features : [];
+      if (!rawPins.length && !rawAreas.length) {
+        status.textContent = `No saved ${kindLbl} matched that filter.`;
         if (clearViz) clearViz.hidden = true;
         return;
       }
+
       // Slightly fan out stacked pins sharing identical coordinates so every report is individually visible & clickable.
       const seenCoord = new Map();
-      const features = rawFeats.map((feat) => {
+      const pinFeats = rawPins.map((feat) => {
         const [lon, lat] = feat.geometry?.coordinates || [0, 0];
         const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
         const count = seenCoord.get(key) || 0;
@@ -360,30 +415,57 @@
           geometry: { type: 'Point', coordinates: [lon + Math.cos(ang) * dist, lat + Math.sin(ang) * dist] },
         };
       });
-      const data = { type: 'FeatureCollection', features };
-      map.addSource(HP_SRC_ID, { type: 'geojson', data });
-      map.addLayer({
-        id: HP_HALO_ID,
-        type: 'circle',
-        source: HP_SRC_ID,
-        paint: {
-          'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 14, 15],
-          'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
-          'circle-opacity': ['case', ['==', ['get', 'is_historical'], true], 0.26, 0.30],
-          'circle-blur': 0.55,
-        },
-      });
-      map.addLayer({
-        id: HP_DOT_ID,
-        type: 'circle',
-        source: HP_SRC_ID,
-        paint: {
-          'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 7, 8],
-          'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
-          'circle-stroke-color': ['case', ['==', ['get', 'is_historical'], true], '#f3e8ff', '#ffffff'],
-          'circle-stroke-width': 2.2,
-        },
-      });
+
+      if (rawAreas.length) {
+        map.addSource(HP_AREA_SRC_ID, { type: 'geojson', data: { type: 'FeatureCollection', features: rawAreas } });
+        map.addLayer({
+          id: HP_AREA_FILL_ID,
+          type: 'fill',
+          source: HP_AREA_SRC_ID,
+          paint: {
+            'fill-color': ['coalesce', ['get', 'fill'], '#a855f7'],
+            'fill-opacity': ['case', ['==', ['get', 'is_historical'], true], 0.09, 0.12],
+          },
+        });
+        map.addLayer({
+          id: HP_AREA_LINE_ID,
+          type: 'line',
+          source: HP_AREA_SRC_ID,
+          paint: {
+            'line-color': ['coalesce', ['get', 'stroke'], '#a855f7'],
+            'line-width': ['case', ['==', ['get', 'is_historical'], true], 2.0, 2.6],
+            'line-dasharray': [2, 1.5],
+            'line-opacity': 0.9,
+          },
+        });
+      }
+
+      if (pinFeats.length) {
+        map.addSource(HP_SRC_ID, { type: 'geojson', data: { type: 'FeatureCollection', features: pinFeats } });
+        map.addLayer({
+          id: HP_HALO_ID,
+          type: 'circle',
+          source: HP_SRC_ID,
+          paint: {
+            'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 13.5, 15],
+            'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
+            'circle-opacity': ['case', ['==', ['get', 'is_historical'], true], 0.25, 0.30],
+            'circle-blur': 0.55,
+          },
+        });
+        map.addLayer({
+          id: HP_DOT_ID,
+          type: 'circle',
+          source: HP_SRC_ID,
+          paint: {
+            'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 6.8, 8],
+            'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
+            'circle-stroke-color': ['case', ['==', ['get', 'is_historical'], true], '#f3e8ff', '#ffffff'],
+            'circle-stroke-width': 2.2,
+          },
+        });
+      }
+
       if (hpClickBoundMap !== map) {
         hpClickBoundMap = map;
         map.on('click', HP_DOT_ID, (ev) => {
@@ -391,38 +473,43 @@
           if (!f) return;
           showHpPopup(f.properties || {}, ev.point, map.getCanvas?.()?.getBoundingClientRect?.());
         });
+        map.on('click', HP_AREA_FILL_ID, (ev) => {
+          const pinHits = map.getLayer(HP_DOT_ID) ? map.queryRenderedFeatures(ev.point, { layers: [HP_DOT_ID] }) : [];
+          if (pinHits.length) return;
+          const f = ev.features?.[0];
+          if (!f) return;
+          showHpPopup(f.properties || {}, ev.point, map.getCanvas?.()?.getBoundingClientRect?.());
+        });
         map.on('mouseenter', HP_DOT_ID, () => { try { map.getCanvas().style.cursor = 'pointer'; } catch {} });
         map.on('mouseleave', HP_DOT_ID, () => { try { map.getCanvas().style.cursor = ''; } catch {} });
       }
-      // Fit map smoothly around all plotted potholes.
-      let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
-      for (const f of features) {
-        const [lo, la] = f.geometry.coordinates;
-        if (lo < minLon) minLon = lo;
-        if (lo > maxLon) maxLon = lo;
-        if (la < minLat) minLat = la;
-        if (la > maxLat) maxLat = la;
+
+      const box = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const f of [...pinFeats, ...rawAreas]) _extendBoundsFromGeom(f.geometry, box);
+      if (Number.isFinite(box[0])) {
+        if (Math.abs(box[2] - box[0]) < 0.002 && Math.abs(box[3] - box[1]) < 0.002) {
+          map.easeTo?.({ center: [box[0], box[1]], zoom: 13.0, duration: 750 });
+        } else {
+          map.fitBounds?.([[box[0], box[1]], [box[2], box[3]]], { padding: 72, maxZoom: 12.6, duration: 750 });
+        }
       }
-      if (features.length === 1) {
-        map.easeTo?.({ center: [minLon, minLat], zoom: 13.5, duration: 750 });
-      } else {
-        map.fitBounds?.([[minLon, minLat], [maxLon, maxLat]], { padding: 72, maxZoom: 13.2, duration: 750 });
-      }
-      const histCount = features.filter((f) => f.properties?.is_historical).length;
-      const recentCount = features.length - histCount;
+      const allFeats = [...pinFeats, ...rawAreas];
+      const histCount = allFeats.filter((f) => f.properties?.is_historical).length;
+      const recentCount = allFeats.length - histCount;
+      const areaNote = rawAreas.length ? ` (${pinFeats.length} pins, ${rawAreas.length} area outlines)` : '';
       status.textContent = spec.includeHistorical
-        ? `Showing all ${features.length} saved potholes (${recentCount} recent orange/red · ${histCount} historical >14d purple). Click any pin for details.`
-        : `Showing ${features.length} recent potholes (≤14d). Click any pin for details.`;
+        ? `Showing all ${allFeats.length} ${kindLbl}${areaNote}: ${recentCount} recent (≤${winDays}) · ${histCount} historical (>${winDays} purple). Click any item for details.`
+        : `Showing ${allFeats.length} recent ${kindLbl} (≤${winDays})${areaNote}. Click any item for details.`;
       if (clearViz) clearViz.hidden = false;
       if (matchMedia('(max-width: 899px)').matches) showChat(false);
     } catch {
-      status.textContent = 'Could not load pothole locations onto the map.';
+      status.textContent = `Could not load ${kindLbl} onto the map.`;
     }
   }
 
   function runMapViz(spec) {
-    if (spec?.type === 'potholes') {
-      void showHermesPotholesOnMap(spec);
+    if (spec?.type === 'archive') {
+      void showHermesArchiveOnMap(spec);
       return;
     }
     clearHermesPotholesOverlay();
@@ -588,4 +675,349 @@
     clear.disabled = true;
   }
   showChat(false);
+
+  // ---------------- Direct JPS Panel "Include archived history (>7d / >14d)" Toggle ----------------
+  // Mounts a clean checkbox right below .jps-layer-buttons inside the JPS monitoring panel so visitors
+  // can view historical Flood News, Social Media News (X), and Potholes directly on the map without Ask Hermes.
+  (() => {
+    const AP_PIN_SRC = 'selangor-archived-panel-pins-src';
+    const AP_AREA_SRC = 'selangor-archived-panel-areas-src';
+    const AP_AREA_FILL = 'selangor-archived-panel-areas-fill';
+    const AP_AREA_LINE = 'selangor-archived-panel-areas-line';
+    const AP_HALO = 'selangor-archived-panel-pins-halo';
+    const AP_DOT = 'selangor-archived-panel-pins-dots';
+
+    let archEnabled = false;
+    let archMapBound = null;
+    let archSyncing = false;
+    let archLastSig = '';
+    let archLastGeo = { pins: [], areas: [] };
+    let archNoteEl = null;
+
+    if (!document.getElementById('selangor-archive-toggle-style')) {
+      const st = document.createElement('style');
+      st.id = 'selangor-archive-toggle-style';
+      st.textContent = `
+        .jps-archive-wrap {
+          margin: 4px 0 6px;
+          padding: 5px 7px;
+          border-radius: 6px;
+          border: 1px solid rgba(168, 85, 247, 0.34);
+          background: rgba(30, 20, 52, 0.48);
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+          box-sizing: border-box;
+        }
+        .jps-archive-wrap label {
+          display: flex;
+          align-items: center;
+          justify-content: flex-start;
+          gap: 6px;
+          width: auto;
+          margin: 0;
+          cursor: pointer;
+          color: #e9d5ff;
+          font-size: 10.5px;
+          font-weight: 600;
+          line-height: 1.3;
+          user-select: none;
+        }
+        .jps-archive-wrap input[type="checkbox"] {
+          width: 13px !important;
+          height: 13px !important;
+          min-width: 13px !important;
+          max-width: 13px !important;
+          flex: 0 0 auto !important;
+          padding: 0 !important;
+          margin: 0 !important;
+          accent-color: #a855f7;
+          cursor: pointer;
+        }
+        .jps-archive-note {
+          font-size: 9.5px;
+          color: #c4b5fd;
+          line-height: 1.3;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(st);
+    }
+
+    function isMapReady(map) {
+      if (!map) return false;
+      if (map.isStyleLoaded?.()) return true;
+      try {
+        const st = map.getStyle?.();
+        return Boolean(st && Array.isArray(st.layers) && st.layers.length > 0);
+      } catch {
+        return false;
+      }
+    }
+
+    function clearArchivePanelLayers() {
+      const map = window.__selangorDashboardViz?.getMap?.();
+      if (!map) return;
+      try {
+        for (const lid of [AP_DOT, AP_HALO, AP_AREA_LINE, AP_AREA_FILL]) {
+          if (map.getLayer?.(lid)) map.removeLayer(lid);
+        }
+        for (const sid of [AP_PIN_SRC, AP_AREA_SRC]) {
+          if (map.getSource?.(sid)) map.removeSource(sid);
+        }
+      } catch {}
+    }
+
+    function drawArchivePanelLayers(pins, areas) {
+      archLastGeo = { pins, areas };
+      const map = window.__selangorDashboardViz?.getMap?.();
+      if (!map || !isMapReady(map)) return;
+      if (!archEnabled || (!pins.length && !areas.length)) {
+        clearArchivePanelLayers();
+        return;
+      }
+      try {
+        const areaFc = { type: 'FeatureCollection', features: areas };
+        if (areas.length) {
+          if (map.getSource(AP_AREA_SRC)) {
+            map.getSource(AP_AREA_SRC).setData(areaFc);
+          } else {
+            map.addSource(AP_AREA_SRC, { type: 'geojson', data: areaFc });
+          }
+          if (!map.getLayer(AP_AREA_FILL)) {
+            map.addLayer({
+              id: AP_AREA_FILL,
+              type: 'fill',
+              source: AP_AREA_SRC,
+              paint: {
+                'fill-color': ['coalesce', ['get', '_arch_color'], '#a855f7'],
+                'fill-opacity': 0.09,
+              },
+            });
+          }
+          if (!map.getLayer(AP_AREA_LINE)) {
+            map.addLayer({
+              id: AP_AREA_LINE,
+              type: 'line',
+              source: AP_AREA_SRC,
+              paint: {
+                'line-color': ['coalesce', ['get', '_arch_color'], '#a855f7'],
+                'line-width': 2.0,
+                'line-dasharray': [2, 1.5],
+                'line-opacity': 0.9,
+              },
+            });
+          }
+        } else {
+          if (map.getLayer(AP_AREA_LINE)) map.removeLayer(AP_AREA_LINE);
+          if (map.getLayer(AP_AREA_FILL)) map.removeLayer(AP_AREA_FILL);
+          if (map.getSource(AP_AREA_SRC)) map.removeSource(AP_AREA_SRC);
+        }
+        const pinFc = { type: 'FeatureCollection', features: pins };
+        if (pins.length) {
+          if (map.getSource(AP_PIN_SRC)) {
+            map.getSource(AP_PIN_SRC).setData(pinFc);
+          } else {
+            map.addSource(AP_PIN_SRC, { type: 'geojson', data: pinFc });
+          }
+          if (!map.getLayer(AP_HALO)) {
+            map.addLayer({
+              id: AP_HALO,
+              type: 'circle',
+              source: AP_PIN_SRC,
+              paint: {
+                'circle-radius': 13,
+                'circle-color': ['coalesce', ['get', '_arch_color'], '#a855f7'],
+                'circle-opacity': 0.24,
+                'circle-blur': 0.55,
+              },
+            });
+          }
+          if (!map.getLayer(AP_DOT)) {
+            map.addLayer({
+              id: AP_DOT,
+              type: 'circle',
+              source: AP_PIN_SRC,
+              paint: {
+                'circle-radius': 6.5,
+                'circle-color': ['coalesce', ['get', '_arch_color'], '#a855f7'],
+                'circle-stroke-color': '#f3e8ff',
+                'circle-stroke-width': 2.0,
+              },
+            });
+          }
+        } else {
+          if (map.getLayer(AP_DOT)) map.removeLayer(AP_DOT);
+          if (map.getLayer(AP_HALO)) map.removeLayer(AP_HALO);
+          if (map.getSource(AP_PIN_SRC)) map.removeSource(AP_PIN_SRC);
+        }
+        if (archMapBound !== map) {
+          archMapBound = map;
+          map.on('styledata', () => {
+            if (!archEnabled) return;
+            if ((archLastGeo.pins.length && !map.getSource(AP_PIN_SRC)) || (archLastGeo.areas.length && !map.getSource(AP_AREA_SRC))) {
+              drawArchivePanelLayers(archLastGeo.pins, archLastGeo.areas);
+            }
+          });
+          map.on('click', AP_DOT, (ev) => {
+            const f = ev.features?.[0];
+            if (!f) return;
+            showHpPopup(f.properties || {}, ev.point, map.getCanvas?.()?.getBoundingClientRect?.());
+          });
+          map.on('click', AP_AREA_FILL, (ev) => {
+            const pinHits = map.getLayer(AP_DOT) ? map.queryRenderedFeatures(ev.point, { layers: [AP_DOT] }) : [];
+            if (pinHits.length) return;
+            const f = ev.features?.[0];
+            if (!f) return;
+            showHpPopup(f.properties || {}, ev.point, map.getCanvas?.()?.getBoundingClientRect?.());
+          });
+          map.on('mouseenter', AP_DOT, () => { try { map.getCanvas().style.cursor = 'pointer'; } catch {} });
+          map.on('mouseleave', AP_DOT, () => { try { map.getCanvas().style.cursor = ''; } catch {} });
+        }
+      } catch {}
+    }
+
+    function activeArchiveKinds() {
+      const panelEl = document.querySelector('.selangor-jps-panel');
+      if (!panelEl) return { news: false, social: false, potholes: false };
+      const btns = Array.from(panelEl.querySelectorAll('.jps-layer-buttons button'));
+      const isOn = (label) => {
+        const b = btns.find((el) => el.textContent.trim().toLowerCase() === label.toLowerCase());
+        return b?.getAttribute('aria-pressed') === 'true';
+      };
+      return {
+        news: isOn('Flood news'),
+        social: isOn('Social Media News'),
+        potholes: isOn('Potholes'),
+      };
+    }
+
+    async function syncArchivedOverlay(force = false) {
+      if (!archEnabled) {
+        archLastSig = '';
+        clearArchivePanelLayers();
+        archLastGeo = { pins: [], areas: [] };
+        if (archNoteEl) archNoteEl.hidden = true;
+        return;
+      }
+      const active = activeArchiveKinds();
+      const sig = `${active.news ? 1 : 0}|${active.social ? 1 : 0}|${active.potholes ? 1 : 0}`;
+      if (!force && sig === archLastSig) return;
+      if (!active.news && !active.social && !active.potholes) {
+        archLastSig = sig;
+        clearArchivePanelLayers();
+        archLastGeo = { pins: [], areas: [] };
+        if (archNoteEl) {
+          archNoteEl.hidden = false;
+          archNoteEl.textContent = 'Turn on Flood news, Social Media News, or Potholes above to show archived history.';
+        }
+        return;
+      }
+      if (archSyncing) return;
+      archSyncing = true;
+      archLastSig = sig;
+      if (archNoteEl) {
+        archNoteEl.hidden = false;
+        archNoteEl.textContent = 'Loading archived history…';
+      }
+      try {
+        const jobs = [];
+        if (active.news) {
+          jobs.push(
+            fetch('/full/flood-news.geojson?historical=1', { cache: 'no-store' }).then((r) => r.json()).then((d) => ({ kind: 'news', geom: 'pin', color: '#818cf8', data: d })),
+            fetch('/full/flood-news-areas.geojson?historical=1', { cache: 'no-store' }).then((r) => r.json()).then((d) => ({ kind: 'news', geom: 'area', color: '#818cf8', data: d })),
+          );
+        }
+        if (active.social) {
+          jobs.push(
+            fetch('/full/x-flood.geojson?historical=1', { cache: 'no-store' }).then((r) => r.json()).then((d) => ({ kind: 'social', geom: 'pin', color: '#c084fc', data: d })),
+            fetch('/full/x-flood-areas.geojson?historical=1', { cache: 'no-store' }).then((r) => r.json()).then((d) => ({ kind: 'social', geom: 'area', color: '#c084fc', data: d })),
+          );
+        }
+        if (active.potholes) {
+          jobs.push(
+            fetch('/full/potholes.geojson?historical=1', { cache: 'no-store' }).then((r) => r.json()).then((d) => ({ kind: 'potholes', geom: 'pin', color: '#e879f9', data: d })),
+          );
+        }
+        const results = await Promise.all(jobs);
+        const rawPins = [];
+        const rawAreas = [];
+        const counts = { news: 0, social: 0, potholes: 0 };
+        for (const r of results) {
+          const feats = Array.isArray(r.data?.features) ? r.data.features : [];
+          for (const f of feats) {
+            if (!f?.properties?.is_historical) continue;
+            const tagged = {
+              ...f,
+              properties: { ...f.properties, _archive_kind: r.kind, _arch_color: r.color },
+            };
+            counts[r.kind] += 1;
+            if (r.geom === 'area') rawAreas.push(tagged);
+            else rawPins.push(tagged);
+          }
+        }
+        // Slightly separate archived pins that share identical coordinates so each is clickable.
+        const seen = new Map();
+        const pins = rawPins.map((feat) => {
+          const [lon, lat] = feat.geometry?.coordinates || [0, 0];
+          const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
+          const c = seen.get(key) || 0;
+          seen.set(key, c + 1);
+          if (c === 0) return feat;
+          const ang = (c - 1) * 1.35 + 0.55;
+          const dist = 0.0014 * Math.ceil(c / 6);
+          return { ...feat, geometry: { type: 'Point', coordinates: [lon + Math.cos(ang) * dist, lat + Math.sin(ang) * dist] } };
+        });
+        drawArchivePanelLayers(pins, rawAreas);
+        const parts = [];
+        if (active.news) parts.push(`${counts.news} archived news`);
+        if (active.social) parts.push(`${counts.social} archived X`);
+        if (active.potholes) parts.push(`${counts.potholes} archived potholes`);
+        if (archNoteEl) {
+          archNoteEl.hidden = false;
+          archNoteEl.textContent = `Showing on map (purple): ${parts.join(' · ')}. Click any pin for details.`;
+        }
+      } catch {
+        if (archNoteEl) {
+          archNoteEl.hidden = false;
+          archNoteEl.textContent = 'Could not load archived history.';
+        }
+      } finally {
+        archSyncing = false;
+      }
+    }
+
+    function mountArchiveToggle() {
+      const panelEl = document.querySelector('.selangor-jps-panel');
+      const btnBar = panelEl?.querySelector('.jps-layer-buttons');
+      if (!btnBar || panelEl.querySelector('.jps-archive-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'jps-archive-wrap';
+      wrap.innerHTML = `
+        <label title="Show older archived (>7d news/X, >14d potholes) reports in purple alongside active layers">
+          <input type="checkbox" data-jps-archive-chk>
+          <span>Include archived history (&gt;7d / &gt;14d)</span>
+        </label>
+        <div class="jps-archive-note" data-jps-archive-note hidden></div>
+      `;
+      const anchor = panelEl.querySelector('.jps-news-controls') || btnBar;
+      anchor.after(wrap);
+      const chk = wrap.querySelector('[data-jps-archive-chk]');
+      archNoteEl = wrap.querySelector('[data-jps-archive-note]');
+      chk.addEventListener('change', () => {
+        archEnabled = Boolean(chk.checked);
+        void syncArchivedOverlay(true);
+      });
+      // Re-sync ONLY when Flood news, Social Media News, or Potholes actually changes on/off state.
+      const obs = new MutationObserver(() => {
+        if (archEnabled) void syncArchivedOverlay(false);
+      });
+      obs.observe(btnBar, { subtree: true, attributes: true, attributeFilter: ['aria-pressed'] });
+    }
+
+    const panelObs = new MutationObserver(() => mountArchiveToggle());
+    panelObs.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    mountArchiveToggle();
+    setTimeout(mountArchiveToggle, 600);
+    setTimeout(mountArchiveToggle, 1600);
+  })();
 })();

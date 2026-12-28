@@ -78,7 +78,7 @@ async function serveTools() {
       metric: observationMetric, ...observationWindow }),
   }, ({ stations, ...filters }) => records('/api/compare-stations', { ...filters, station: stations }));
   server.registerTool('search_flood_reports', {
-    description: 'Find saved flood reports by tagged place name or alias before limiting results. Use ISO times with +08:00 to filter publication dates. Return the original article URLs and preserve location precision.',
+    description: 'Find saved flood reports by tagged place name or alias before limiting results (including archived reports older than 7 days). Use ISO times with +08:00 to filter publication dates. Return the original article URLs, preserve location precision, and copy the returned map_action verbatim onto its own line when asked to show or visualize them on the map.',
     inputSchema: z.object({ place: z.string().trim().min(2).max(100), ...timeRange,
       limit: z.number().int().min(1).max(30).default(10) }),
   }, (filters) => records('/api/flood-reports/place', filters));
@@ -87,7 +87,7 @@ async function serveTools() {
     inputSchema: z.object({ station: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i), metric: observationMetric }),
   }, (filters) => records('/api/station-map-action', filters));
   server.registerTool('social_flood_reports', {
-    description: 'Read saved unverified flood posts from X (Social Media) across English (en), Malay (ms), Chinese (zh), or mixed posts. Optionally filter by place name, language, or ISO publication time with +08:00. Always label results as unverified social media reports and preserve the original X post URLs.',
+    description: 'Read saved unverified flood posts from X (Social Media) across English (en), Malay (ms), Chinese (zh), or mixed posts (including older archived posts >7 days). Optionally filter by place name, language, or ISO publication time with +08:00. Always label results as unverified social media reports, preserve the original X post URLs, and copy the returned map_action verbatim onto its own line when asked to visualize social flood reports on the map.',
     inputSchema: z.object({
       place: z.string().trim().min(2).max(100).optional(),
       language: z.enum(['en', 'ms', 'zh', 'mixed']).optional(),
@@ -121,9 +121,9 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/threshold-ranking', filters));
   server.registerTool('visualize_on_map', {
-    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "flood_forecast" (turn on the experimental 1-6h flood risk forecast layer), "potholes" (plot pothole reports on the map — set include_historical: true to plot ALL saved potholes including archived >14d historical reports, distinguished by colour from recent <=14d pins), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast, floodForecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
+    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "flood_forecast" (turn on the experimental 1-6h flood risk forecast layer), "potholes" / "news" / "social" (plot pothole reports, online flood news, or unverified X social flood posts on the map — set include_historical: true to plot ALL saved reports including archived older ones, distinguished by purple colour from recent pins), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast, floodForecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
     inputSchema: z.object({
-      mode: z.enum(['top_rain', 'water_alerts', 'flood_forecast', 'potholes', 'focus', 'stations']),
+      mode: z.enum(['top_rain', 'water_alerts', 'flood_forecast', 'potholes', 'news', 'social', 'focus', 'stations']),
       district: district.optional(),
       layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast', 'floodForecast'])).max(11).optional(),
       period: z.enum(['hour', 'today']).optional(),

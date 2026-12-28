@@ -453,18 +453,26 @@ def classify_post(post, places, *, demo=False, ai_verifier=None):
     }
 
 
-def map_features(reports, areas, as_of=None):
+def map_features(reports, areas, as_of=None, *, include_historical=False, district=None):
     as_of = as_of or now()
     outline_cutoff = as_of - timedelta(hours=OUTLINE_HOURS)
+    dist_filter = str(district or '').strip().lower()
+    if dist_filter in ('', 'all'):
+        dist_filter = ''
     groups = {}
     for report in sorted(reports, key=lambda r: parse_time(r['published'])):
-        if not recent(report['published'], as_of):
+        is_recent = recent(report['published'], as_of)
+        if not is_recent and not include_historical:
             continue
         published = parse_time(report['published']).astimezone(MYT)
         for place in report.get('places', ()):
             area = place.get('area')
-            if area and published < outline_cutoff:
+            if area and published < outline_cutoff and not include_historical:
                 continue
+            if dist_filter:
+                p_blob = f"{place.get('name') or ''} {place.get('area') or ''} {place.get('boundary') or ''}".lower()
+                if dist_filter not in p_blob:
+                    continue
             key = (place['name'], area or tuple(place['coordinates']))
             groups.setdefault(key, []).append((place, report))
 
@@ -485,7 +493,12 @@ def map_features(reports, areas, as_of=None):
         published = parse_time(newest['published']).astimezone(MYT)
         day = newest.get('event_day')
         age_days = max(0.0, (as_of - published).total_seconds() / 86400)
-        _, band, colour = next((b for b in SOCIAL_AGE_BANDS if age_days < b[0]), SOCIAL_AGE_BANDS[-1])
+        is_historical = age_days >= REPORT_DAYS
+        if is_historical:
+            band = f'Historical ({int(age_days)}d ago)'
+            colour = '#a855f7'
+        else:
+            _, band, colour = next((b for b in SOCIAL_AGE_BANDS if age_days < b[0]), SOCIAL_AGE_BANDS[-1])
         is_demo = bool(newest.get('demo'))
         properties = {
             'Location': name,
@@ -496,6 +509,8 @@ def map_features(reports, areas, as_of=None):
             'Description': newest.get('description') or newest['headline'],
             'Published (MYT)': published.strftime('%d %b %Y, %H:%M MYT'),
             'News age': band,
+            'Archive status': 'Historical (>7d archived)' if is_historical else 'Recent (≤7d)',
+            'is_historical': is_historical,
             'Location precision': place['precision'],
             'Reports': len(linked),
             'Read latest report': newest['url'],
@@ -638,16 +653,22 @@ class XCollector:
             self.status = text
         print(f'X social: {text}', flush=True)
 
-    def current_reports(self):
+    def current_reports(self, include_historical=False):
         if self.demo:
             return list(self.demo_reports)
         if self.store is None:
             return []
-        since = utc_now() - timedelta(days=REPORT_DAYS)
+        since = None if include_historical else (utc_now() - timedelta(days=REPORT_DAYS))
         return self.store.recent_x_reports(since)
 
-    def map_layers(self):
-        return map_features(self.current_reports(), self.places.areas, self.clock())
+    def map_layers(self, *, include_historical=False, district=None):
+        return map_features(
+            self.current_reports(include_historical=include_historical),
+            self.places.areas,
+            self.clock(),
+            include_historical=include_historical,
+            district=district,
+        )
 
     def snapshot(self):
         stamp = self.clock()

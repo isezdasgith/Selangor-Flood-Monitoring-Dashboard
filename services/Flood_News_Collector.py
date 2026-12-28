@@ -646,12 +646,16 @@ def check_source(source, listings, seen, places):
     return len(urls), processed, errors
 
 
-def map_features(reports, areas, as_of=None):
+def map_features(reports, areas, as_of=None, *, include_historical=False, district=None):
     as_of = as_of or now()
     outline_cutoff = as_of - timedelta(hours=OUTLINE_HOURS)
+    dist_filter = str(district or '').strip().lower()
+    if dist_filter in ('', 'all'):
+        dist_filter = ''
     groups = {}
     for report in sorted(reports, key=lambda r: datetime.fromisoformat(r['published'])):
-        if not recent(report['published'], as_of):
+        is_recent = recent(report['published'], as_of)
+        if not is_recent and not include_historical:
             continue
         headline = report.get('headline') or ''
         places = report.get('places') or []
@@ -662,8 +666,12 @@ def map_features(reports, areas, as_of=None):
         published = datetime.fromisoformat(report['published'])
         for place in places:
             area = place.get('area')
-            if area and published < outline_cutoff:
+            if area and published < outline_cutoff and not include_historical:
                 continue
+            if dist_filter:
+                p_blob = f"{place.get('name') or ''} {place.get('area') or ''} {place.get('boundary') or ''}".lower()
+                if dist_filter not in p_blob:
+                    continue
             # Reports on the same map feature share its newest eligible publication and colour.
             key = (place['name'], area or tuple(place['coordinates']))
             groups.setdefault(key, []).append((place, report))
@@ -679,22 +687,29 @@ def map_features(reports, areas, as_of=None):
         linked = list({r['url']: r for _, r in entries}.values())
         published = datetime.fromisoformat(newest['published'])
         day = newest['event_day']
-        age_days = (as_of - published).total_seconds() / 86400
-        _, band, colour = next(band for band in AGE_BANDS if age_days < band[0])
+        age_days = max(0.0, (as_of - published).total_seconds() / 86400)
+        is_historical = age_days >= REPORT_DAYS
+        if is_historical:
+            band = f'Historical ({int(age_days)}d ago)'
+            colour = '#a855f7'
+        else:
+            _, band, colour = next((b for b in AGE_BANDS if age_days < b[0]), AGE_BANDS[-1])
         properties = {
             'Location': name, 'Alert': 'Reported flooding', 'Headline': newest['headline'], 'Sources': ', '.join(sources),
             'Description': newest.get('description') or newest['headline'],
             'Published (MYT)': published.strftime('%d %b %Y, %H:%M MYT'), 'News age': band,
+            'Archive status': 'Historical (>7d archived)' if is_historical else 'Recent (≤7d)',
+            'is_historical': is_historical,
             'Location precision': place['precision'], 'Reports': len(linked), 'Read latest report': newest['url'],
             'Incident date': date.fromisoformat(day).strftime('%d %b %Y') if day else 'Not stated',
-            'marker-color': colour, 'fill': colour, 'stroke': colour if place.get('area') else '#17202e',
+            'marker-color': colour, 'fill': colour, 'stroke': colour if place.get('area') else ('#f3e8ff' if is_historical else '#17202e'),
         }
         if newest.get('location_review'):
             properties['Locations to review'] = ' · '.join(newest['location_review'])
         if place.get('reference'):
             properties['Location reference'] = place['reference']
         if place.get('area'):
-            properties.update({'fill-opacity': 0.035, 'stroke-opacity': 0.96, 'stroke-width': 2.6})
+            properties.update({'fill-opacity': 0.05 if is_historical else 0.035, 'stroke-opacity': 0.90 if is_historical else 0.96, 'stroke-width': 2.2 if is_historical else 2.6})
             properties['Reference boundary'] = place['boundary']
             if place.get('boundary_source'):
                 properties['Boundary source'] = place['boundary_source']

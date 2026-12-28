@@ -375,10 +375,10 @@ VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news'
 
 def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None, horizon=3, include_historical=False):
     district_token = district.replace(' ', '_') if district else 'ALL'
-    if mode == 'potholes':
+    if mode in ('potholes', 'news', 'social'):
         scope = 'all' if include_historical else 'recent'
         return {'mode': mode, 'district': district or 'ALL', 'include_historical': bool(include_historical),
-                'map_action': f'[[viz:potholes:{district_token}:{scope}]]'}
+                'map_action': f'[[viz:{mode}:{district_token}:{scope}]]'}
     if mode == 'flood_forecast':
         h = int(horizon) if str(horizon or '3') in ('0', '1', '3', '6') else 3
         return {'mode': mode, 'horizon': h, 'district': district or 'ALL',

@@ -335,16 +335,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
-    def news_map(self, index):
-        data = self.server.store.news_state() or {'reports': {}}
-        layers = news.map_features(data['reports'].values(), self.server.collector.places.areas)
+    def news_map(self, index, query=''):
+        params = parse_qs(query, max_num_fields=6) if query else {}
+        inc_hist = (
+            params.get('historical', ['0'])[0].strip().lower() in ('1', 'true', 'yes', 'all')
+            or params.get('days', [''])[0].strip().lower() == 'all'
+        )
+        district = params.get('district', [''])[0].strip() or None
+        if inc_hist:
+            reports = self.server.store.all_news_reports()
+        else:
+            data = self.server.store.news_state() or {'reports': {}}
+            reports = list(data['reports'].values())
+        layers = news.map_features(
+            reports,
+            self.server.collector.places.areas,
+            include_historical=inc_hist,
+            district=district,
+        )
         self.json(layers[index], geo=True)
 
-    def social_map(self, index):
+    def social_map(self, index, query=''):
         if self.server.x_collector is None:
             self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
             return
-        layers = self.server.x_collector.map_layers()
+        params = parse_qs(query, max_num_fields=6) if query else {}
+        inc_hist = (
+            params.get('historical', ['0'])[0].strip().lower() in ('1', 'true', 'yes', 'all')
+            or params.get('days', [''])[0].strip().lower() == 'all'
+        )
+        district = params.get('district', [''])[0].strip() or None
+        layers = self.server.x_collector.map_layers(include_historical=inc_hist, district=district)
         self.json(layers[index], geo=True)
 
     def send_dem_png(self):
@@ -648,9 +669,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif resource in FEEDS.values():
             self.saved_feed(resource.rsplit('/', 1)[1])
         elif resource in LOCAL_NEWS_MAP:
-            self.news_map(LOCAL_NEWS_MAP[resource])
+            self.news_map(LOCAL_NEWS_MAP[resource], query)
         elif resource in LOCAL_SOCIAL_MAP:
-            self.social_map(LOCAL_SOCIAL_MAP[resource])
+            self.social_map(LOCAL_SOCIAL_MAP[resource], query)
         elif resource in LOCAL_FORECAST_MAP:
             self.flood_forecast_map(LOCAL_FORECAST_MAP[resource], query)
         elif resource == '/potholes.geojson':
@@ -729,9 +750,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path in MAP_PATHS:
             self.json(self.server.jps_map.layers()[MAP_PATHS[path]], geo=True)
         elif path in NEWS_MAP:
-            self.news_map(NEWS_MAP[path])
+            self.news_map(NEWS_MAP[path], query)
         elif path in SOCIAL_MAP:
-            self.social_map(SOCIAL_MAP[path])
+            self.social_map(SOCIAL_MAP[path], query)
         elif path in FORECAST_MAP:
             self.flood_forecast_map(FORECAST_MAP[path], query)
         elif path == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
@@ -778,9 +799,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path in FEEDS.values():
             self.saved_feed(path.rsplit('/', 1)[1])
         elif path in LOCAL_NEWS_MAP:
-            self.news_map(LOCAL_NEWS_MAP[path])
+            self.news_map(LOCAL_NEWS_MAP[path], query)
         elif path in LOCAL_SOCIAL_MAP:
-            self.social_map(LOCAL_SOCIAL_MAP[path])
+            self.social_map(LOCAL_SOCIAL_MAP[path], query)
         elif path in LOCAL_FORECAST_MAP:
             self.flood_forecast_map(LOCAL_FORECAST_MAP[path], query)
         elif path == '/potholes.geojson':
@@ -816,7 +837,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     result['trend_over_returned_readings'] = water_level_trend(rows)
                 self.json(result)
             else:
-                self.json({'rows': store.reports(start, end, limit)})
+                self.json({
+                    'rows': store.reports(start, end, limit),
+                    'map_action': '[[viz:news:ALL:all]]',
+                    'note': 'Copy map_action verbatim onto its own line to give the visitor a Visualize on map button that plots BOTH recent (<=7d) and historical (>7d archived) flood news reports.',
+                })
         elif path == '/api/x-flood-reports':
             args, start, end, limit = history_parameters(query, default_limit=10)
             if not 1 <= limit <= 30:
@@ -830,6 +855,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.json({
                 'source': 'X (Social Media) · unverified',
                 'rows': store.social_reports(start, end, limit, place=place, language=language),
+                'map_action': '[[viz:social:ALL:all]]',
+                'note': 'Copy map_action verbatim onto its own line to give the visitor a Visualize on map button that plots BOTH recent (<=7d) and historical (>7d archived) unverified X flood reports.',
             })
         elif path == '/api/pothole-reports':
             args, start, end, limit = history_parameters(query, default_limit=15)
@@ -885,7 +912,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not 2 <= len(place) <= 100 or not 1 <= limit <= 30:
                 raise ValueError('Supply a place name and choose 1 to 30 saved reports.')
             self.json({'place': place, 'matched_by': 'saved place tags and aliases',
-                       'rows': store.reports(start, end, limit, place=place)})
+                       'rows': store.reports(start, end, limit, place=place),
+                       'map_action': '[[viz:news:ALL:all]]'})
         elif path == '/api/rain-ranking':
             raw_district = args.get('district', [''])[0].strip()
             district = station_district(raw_district.upper().removeprefix('WILAYAH PERSEKUTUAN ')) if raw_district else None

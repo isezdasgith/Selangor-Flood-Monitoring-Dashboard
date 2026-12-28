@@ -303,6 +303,15 @@ class MonitoringStore:
                                        (urls,)).fetchall()
             return {**state, 'reports': {row['url']: row['report'] for row in reports}}
 
+    def all_news_reports(self):
+        with self.connect() as database:
+            rows = database.execute('''
+                SELECT url, report
+                FROM selangor_monitoring.flood_reports
+                ORDER BY published_at DESC, url DESC
+            ''').fetchall()
+            return [row['report'] for row in rows]
+
     def x_state(self):
         with self.connect() as database:
             row = database.execute("SELECT payload FROM selangor_monitoring.feed_state WHERE feed = 'x_flood_state'").fetchone()
@@ -334,9 +343,9 @@ class MonitoringStore:
             rows = database.execute('''
                 SELECT post_id, report
                 FROM selangor_monitoring.x_flood_reports
-                WHERE published_at >= %s
+                WHERE (%s::timestamptz IS NULL OR published_at >= %s::timestamptz)
                 ORDER BY published_at DESC, post_id DESC
-            ''', (since,)).fetchall()
+            ''', (since, since)).fetchall()
             return [row['report'] for row in rows]
 
     def feed_json(self, key):
