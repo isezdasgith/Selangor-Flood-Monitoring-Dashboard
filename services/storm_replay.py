@@ -7,7 +7,9 @@ observed archived timestamps and flags offline collection gaps transparently wit
 """
 
 from datetime import datetime, timedelta, timezone
+import json
 import math
+from pathlib import Path
 import threading
 import time
 
@@ -15,6 +17,27 @@ from monitoring_store import MYT, point, utc_now
 
 
 CATALOG_TTL_SECONDS = 5 * 60
+PROJECT_PATH = Path(__file__).resolve().parent.parent / 'SelangorMonitoring.geolibre'
+
+
+def _load_project_station_coords(project_path=PROJECT_PATH):
+    """Load Selangor JPS station coordinates from SelangorMonitoring.geolibre (Selangor feeds omit lat/lon in jps_records)."""
+    coords = {}
+    try:
+        proj = json.loads(Path(project_path).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return coords
+    for layer in proj.get('layers', []):
+        if layer.get('id') in ('selangor-jps-water', 'selangor-jps-alerts', 'selangor-jps-rain'):
+            for feat in (layer.get('geojson') or {}).get('features', []):
+                props = feat.get('properties') or {}
+                code = str(props.get('Station code') or '').strip().upper()
+                xy = (feat.get('geometry') or {}).get('coordinates')
+                if code and isinstance(xy, list) and len(xy) == 2 and code not in coords:
+                    lo, la = point(xy[0], xy[1])
+                    if lo is not None and la is not None:
+                        coords[code] = (round(lo, 5), round(la, 5))
+    return coords
 
 
 def _num(val):
@@ -40,13 +63,37 @@ def _rain_color_and_tier(mm_1h):
     return '#93c5fd', 'Trace', 4.0
 
 
-def _river_status(wl, th_alert, th_warn, th_danger, nat_status=''):
+def _clean_threshold(th, th_normal=None, all_zero=False):
+    if th is None or th <= -50.0 or th >= 500.0:
+        return None
+    # JPS uses 0 / 0.0 as a placeholder when a threshold is not defined (e.g. dam/normal > 0 with alert=0).
+    if th == 0.0 and (all_zero or th_normal is None or th_normal >= 0.0):
+        return None
+    return float(th)
+
+
+def _river_status(wl, th_alert, th_warn, th_danger, nat_status='', th_normal=None, nat_threshold=None):
+    all_zero = (
+        (th_alert is None or th_alert == 0.0)
+        and (th_warn is None or th_warn == 0.0)
+        and (th_danger is None or th_danger == 0.0)
+    )
+    a = _clean_threshold(th_alert, th_normal, all_zero)
+    w = _clean_threshold(th_warn, th_normal, all_zero)
+    d = _clean_threshold(th_danger, th_normal, all_zero)
     ns = str(nat_status or '').strip().lower()
-    if ns == 'danger' or (th_danger is not None and wl >= th_danger):
+    if ns == 'danger' and d is None and nat_threshold is not None:
+        d = _clean_threshold(nat_threshold, th_normal, False)
+    elif ns == 'warning' and w is None and nat_threshold is not None:
+        w = _clean_threshold(nat_threshold, th_normal, False)
+    elif ns == 'alert' and a is None and nat_threshold is not None:
+        a = _clean_threshold(nat_threshold, th_normal, False)
+
+    if ns == 'danger' or (d is not None and wl >= d):
         return 'Danger', 3, '#ef4444'
-    if ns == 'warning' or (th_warn is not None and wl >= th_warn):
+    if ns == 'warning' or (w is not None and wl >= w):
         return 'Warning', 2, '#f97316'
-    if ns == 'alert' or (th_alert is not None and wl >= th_alert):
+    if ns == 'alert' or (a is not None and wl >= a):
         return 'Alert', 1, '#facc15'
     return 'Normal', 0, '#2dd4bf'
 
@@ -61,9 +108,35 @@ class StormReplayService:
         self._catalog_at = 0.0
         self._stuck_codes = set()
         self._stuck_at = 0.0
+        self._station_coords = _load_project_station_coords()
+        self._coords_db_loaded = False
+
+    def _ensure_station_coords(self, conn):
+        """Merge SelangorMonitoring.geolibre station coordinates with any PostGIS jps_records geom points."""
+        with self.lock:
+            if self._coords_db_loaded:
+                return dict(self._station_coords)
+        rows = conn.execute('''
+            SELECT DISTINCT upper(station_code) AS code,
+                   ST_X(geom) AS lon,
+                   ST_Y(geom) AS lat
+            FROM selangor_monitoring.jps_records
+            WHERE geom IS NOT NULL AND station_code IS NOT NULL
+        ''').fetchall()
+        merged = dict(self._station_coords)
+        for r in rows:
+            code = r.get('code')
+            if code and code not in merged:
+                lo, la = point(r['lon'], r['lat'])
+                if lo is not None and la is not None:
+                    merged[code] = (round(lo, 5), round(la, 5))
+        with self.lock:
+            self._station_coords = merged
+            self._coords_db_loaded = True
+            return dict(self._station_coords)
 
     def _get_stuck_river_codes(self, conn):
-        """Identify persistently frozen river gauges (range <= 1.5cm across >= 8 readings) so they don't pollute replays."""
+        """Identify persistently frozen river gauges (range <= 1.5cm across >= 8 readings and >= 18h) so they don't pollute replays."""
         now_m = time.monotonic()
         with self.lock:
             if self._stuck_at > 0 and (now_m - self._stuck_at) < 1800:
@@ -74,9 +147,12 @@ class StormReplayService:
             WHERE feed IN ('water', 'territories-water')
               AND observed_at >= now() - interval '30 days'
               AND (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+              AND (payload->>'waterLevel')::double precision > -50.0
+              AND (payload->>'waterLevel')::double precision < 500.0
               AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
             GROUP BY upper(station_code)
             HAVING count(*) >= 8
+               AND extract(epoch FROM (max(observed_at) - min(observed_at))) >= 18 * 3600
                AND (max((payload->>'waterLevel')::double precision) - min((payload->>'waterLevel')::double precision)) <= 0.015
         ''').fetchall()
         codes = {r['code'] for r in rows if r.get('code')}
@@ -117,15 +193,16 @@ class StormReplayService:
                 }
 
             # Scan hourly rain intensity peaks across the archive to cluster contiguous recorded storms.
+            # Require >= 15 active gauges in the hour so stray 1-station stale timestamps from an offline PC are never promoted as storms.
             hr_rows = conn.execute('''
                 SELECT date_trunc('hour', observed_at) AS hr_utc,
                        count(DISTINCT upper(station_code)) FILTER (
                            WHERE (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
-                             AND (payload->>'hourlyRainfall')::double precision >= 10.0
+                             AND (payload->>'hourlyRainfall')::double precision >= 11.0
                        ) AS mod_gauges,
                        count(DISTINCT upper(station_code)) FILTER (
                            WHERE (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
-                             AND (payload->>'hourlyRainfall')::double precision >= 30.0
+                             AND (payload->>'hourlyRainfall')::double precision >= 31.0
                        ) AS heavy_gauges,
                        max(CASE WHEN (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
                                 THEN (payload->>'hourlyRainfall')::double precision END) AS peak_1h_mm,
@@ -135,20 +212,23 @@ class StormReplayService:
                   AND observed_at IS NOT NULL
                   AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                 GROUP BY 1
-                HAVING max(CASE WHEN (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
+                HAVING count(DISTINCT upper(station_code)) >= 15
+                   AND (
+                       max(CASE WHEN (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
                                 THEN (payload->>'hourlyRainfall')::double precision END) >= 18.0
-                    OR count(DISTINCT upper(station_code)) FILTER (
-                           WHERE (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
-                             AND (payload->>'hourlyRainfall')::double precision >= 10.0
-                       ) >= 6
+                       OR count(DISTINCT upper(station_code)) FILTER (
+                              WHERE (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
+                                AND (payload->>'hourlyRainfall')::double precision >= 11.0
+                          ) >= 6
+                   )
                 ORDER BY 1 ASC
             ''').fetchall()
 
-            # Group significant rain hours separated by <= 3 hours into coherent storm events.
+            # Group significant rain hours separated by <= 5 hours into coherent storm events (avoids duplicate overlapping afternoon/evening windows).
             clusters = []
             for r in hr_rows:
                 hr = r['hr_utc']
-                if not clusters or (hr - clusters[-1]['end_core']).total_seconds() > 3.5 * 3600:
+                if not clusters or (hr - clusters[-1]['end_core']).total_seconds() > 5.0 * 3600:
                     clusters.append({
                         'start_core': hr,
                         'end_core': hr,
@@ -173,7 +253,7 @@ class StormReplayService:
                 win_end = c['end_core'] + timedelta(hours=4)
                 st_myt = win_start.astimezone(MYT)
                 en_myt = win_end.astimezone(MYT)
-                # Find peak district during this storm window.
+                # Find peak district during this storm window (matching online stationStatus filter).
                 pk_row = conn.execute('''
                     SELECT district, station_name,
                            max((payload->>'hourlyRainfall')::double precision) AS peak_mm
@@ -181,33 +261,38 @@ class StormReplayService:
                     WHERE feed IN ('rain', 'territories-rain')
                       AND observed_at >= %s AND observed_at <= %s
                       AND (payload->>'hourlyRainfall') ~ '^[0-9]+(\\.[0-9]+)?$'
+                      AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                     GROUP BY district, station_name
                     ORDER BY peak_mm DESC
                     LIMIT 1
                 ''', (win_start, win_end)).fetchone()
                 peak_dist = (pk_row['district'].title() if pk_row and pk_row.get('district') else 'Selangor')
                 peak_stn = (pk_row['station_name'] if pk_row else '')
+                # Use the exact window peak (filtered to valid online gauges) so dropdown label always matches replay frames.
+                win_peak_mm = float(pk_row['peak_mm']) if (pk_row and pk_row.get('peak_mm') is not None) else float(c['peak_mm'])
 
-                # Count news + X reports during this window (+6h tail for delayed reporting).
+                # Count news + X reports published within this storm window.
                 rep_counts = conn.execute('''
                     SELECT
                         (SELECT count(*) FROM selangor_monitoring.flood_reports
-                         WHERE published_at >= %s AND published_at <= %s) AS news_cnt,
+                         WHERE published_at >= %s AND published_at <= %s
+                           AND geom IS NOT NULL AND NOT ST_IsEmpty(geom)) AS news_cnt,
                         (SELECT count(*) FROM selangor_monitoring.x_flood_reports
-                         WHERE published_at >= %s AND published_at <= %s) AS x_cnt
-                ''', (win_start, win_end + timedelta(hours=6), win_start, win_end + timedelta(hours=6))).fetchone()
+                         WHERE published_at >= %s AND published_at <= %s
+                           AND geom IS NOT NULL AND NOT ST_IsEmpty(geom)) AS x_cnt
+                ''', (win_start, win_end, win_start, win_end)).fetchone()
 
                 date_lbl = st_myt.strftime('%d %b %Y')
                 time_lbl = f"{st_myt.strftime('%H:%M')}–{en_myt.strftime('%H:%M MYT')}"
                 storms.append({
                     'id': f"storm-{st_myt.strftime('%Y%m%d-%H%M')}",
-                    'label': f"{date_lbl} · {peak_dist} (Peak {c['peak_mm']:.1f} mm/h · {c['max_mod']} mod+ gauges)",
-                    'short_label': f"{date_lbl} · {c['peak_mm']:.0f} mm/h",
+                    'label': f"{date_lbl} · {peak_dist} (Peak {win_peak_mm:.1f} mm/h · {c['max_mod']} mod+ gauges)",
+                    'short_label': f"{date_lbl} · {win_peak_mm:.0f} mm/h",
                     'date_myt': date_lbl,
                     'window_myt': time_lbl,
                     'start_utc': win_start.isoformat(),
                     'end_utc': win_end.isoformat(),
-                    'peak_rain_mm': round(c['peak_mm'], 1),
+                    'peak_rain_mm': round(win_peak_mm, 1),
                     'peak_district': peak_dist,
                     'peak_station': peak_stn,
                     'max_mod_gauges': c['max_mod'],
@@ -285,8 +370,9 @@ class StormReplayService:
 
         with self.store.connect() as conn:
             stuck_codes = self._get_stuck_river_codes(conn)
+            station_coords = self._ensure_station_coords(conn)
 
-            # 1. Fetch rain observations in [t_start, t_end]
+            # 1. Fetch rain observations in [t_start, t_end] (Selangor rain rows store NULL geom and resolve via station_coords)
             rain_rows = conn.execute('''
                 SELECT upper(station_code) AS code,
                        station_name,
@@ -301,12 +387,11 @@ class StormReplayService:
                 FROM selangor_monitoring.jps_records
                 WHERE feed IN ('rain', 'territories-rain')
                   AND observed_at >= %s AND observed_at <= %s
-                  AND geom IS NOT NULL
                   AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                 ORDER BY observed_at ASC
             ''', (t_start, t_end)).fetchall()
 
-            # 2. Fetch water-level observations in [t_start, t_end]
+            # 2. Fetch water-level observations in [t_start, t_end] (Selangor water rows store NULL geom and resolve via station_coords)
             water_rows = conn.execute('''
                 SELECT upper(station_code) AS code,
                        station_name,
@@ -316,22 +401,25 @@ class StormReplayService:
                        ST_Y(geom) AS lat,
                        CASE WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
                             THEN (payload->>'waterLevel')::double precision END AS wl,
+                       CASE WHEN (payload->>'wlth_normal') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            THEN (payload->>'wlth_normal')::double precision END AS th_n,
                        CASE WHEN (payload->>'wlth_alert') ~ '^-?[0-9]+(\\.[0-9]+)?$'
                             THEN (payload->>'wlth_alert')::double precision END AS th_a,
                        CASE WHEN (payload->>'wlth_warning') ~ '^-?[0-9]+(\\.[0-9]+)?$'
                             THEN (payload->>'wlth_warning')::double precision END AS th_w,
                        CASE WHEN (payload->>'wlth_danger') ~ '^-?[0-9]+(\\.[0-9]+)?$'
                             THEN (payload->>'wlth_danger')::double precision END AS th_d,
+                       CASE WHEN (payload->>'threshold') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                            THEN (payload->>'threshold')::double precision END AS nat_th,
                        payload->>'nationalStatus' AS nat_status
                 FROM selangor_monitoring.jps_records
                 WHERE feed IN ('water', 'territories-water')
                   AND observed_at >= %s AND observed_at <= %s
-                  AND geom IS NOT NULL
                   AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                 ORDER BY observed_at ASC
             ''', (t_start, t_end)).fetchall()
 
-            # 3. Fetch matching archived Flood News & X Flood Reports within [t_start, t_end + 4h]
+            # 3. Fetch matching archived Flood News & X Flood Reports within [t_start, t_end]
             news_rows = conn.execute('''
                 SELECT headline, publisher, url, published_at,
                        ST_X(ST_Centroid(geom)) AS lon,
@@ -341,7 +429,7 @@ class StormReplayService:
                   AND geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 ORDER BY published_at ASC
                 LIMIT 120
-            ''', (t_start, t_end + timedelta(hours=4))).fetchall()
+            ''', (t_start, t_end)).fetchall()
 
             x_rows = conn.execute('''
                 SELECT url, language, published_at,
@@ -353,25 +441,54 @@ class StormReplayService:
                   AND geom IS NOT NULL AND NOT ST_IsEmpty(geom)
                 ORDER BY published_at ASC
                 LIMIT 160
-            ''', (t_start, t_end + timedelta(hours=4))).fetchall()
+            ''', (t_start, t_end)).fetchall()
 
         def _bucket_epoch(dt):
             ts = int(dt.timestamp())
             return (ts // bucket_sec) * bucket_sec
 
+        def _resolve_xy(row):
+            lo, la = point(row['lon'], row['lat'])
+            if lo is not None and la is not None:
+                return lo, la
+            xy = station_coords.get(row['code'])
+            return xy if xy is not None else (None, None)
+
         rain_by_b = {}
         for r in rain_rows:
-            if r['r1h'] is None:
+            r1h = r['r1h']
+            if r1h is None or r1h < 0.0 or r1h > 250.0:
+                continue
+            lo, la = _resolve_xy(r)
+            if lo is None or la is None:
                 continue
             b = _bucket_epoch(r['observed_at'])
-            rain_by_b.setdefault(b, {})[r['code']] = r
+            bucket_map = rain_by_b.setdefault(b, {})
+            prev = bucket_map.get(r['code'])
+            # Preserve the PEAK hourly rainfall within each time bucket so brief storm peaks are never overwritten.
+            if prev is None or float(r1h) >= float(prev['r1h']):
+                entry = dict(r)
+                entry['lon'] = lo
+                entry['lat'] = la
+                bucket_map[r['code']] = entry
 
         water_by_b = {}
         for r in water_rows:
-            if r['wl'] is None or r['code'] in stuck_codes:
+            wl = r['wl']
+            if wl is None or wl <= -50.0 or wl >= 500.0 or r['code'] in stuck_codes:
+                continue
+            lo, la = _resolve_xy(r)
+            if lo is None or la is None:
                 continue
             b = _bucket_epoch(r['observed_at'])
-            water_by_b.setdefault(b, {})[r['code']] = r
+            bucket_map = water_by_b.setdefault(b, {})
+            prev = bucket_map.get(r['code'])
+            # Preserve the PEAK water stage within each time bucket so flood crests are never overwritten.
+            if prev is None or float(wl) >= float(prev['wl']):
+                entry = dict(r)
+                entry['lon'] = lo
+                entry['lat'] = la
+                bucket_map[r['code']] = entry
 
         all_buckets = sorted(set(rain_by_b.keys()) | set(water_by_b.keys()))
         # Filter out sparse buckets with fewer than 5 total reporting stations (stray out-of-band timestamps).
@@ -433,6 +550,8 @@ class StormReplayService:
                 delta_h = (b_ts - prev_bucket) / 3600.0
                 if delta_h > max(2.0, (bucket_minutes / 60.0) * 2.5):
                     gap_h = round(delta_h, 1)
+                    # Never compare river levels across an offline PC gap (prevents false tidal/multi-hour "Rising" surges).
+                    prev_water_levels.clear()
             prev_bucket = b_ts
 
             r_dict = rain_by_b.get(b_ts, {})
@@ -485,7 +604,10 @@ class StormReplayService:
 
             for code, w in w_dict.items():
                 wl = float(w['wl'])
-                st_lbl, sev, col = _river_status(wl, w['th_a'], w['th_w'], w['th_d'], w['nat_status'])
+                st_lbl, sev, col = _river_status(
+                    wl, w['th_a'], w['th_w'], w['th_d'], w['nat_status'],
+                    th_normal=w.get('th_n'), nat_threshold=w.get('nat_th'),
+                )
                 prev_wl = prev_water_levels.get(code)
                 delta_m = round(wl - prev_wl, 2) if prev_wl is not None else 0.0
                 prev_water_levels[code] = wl
