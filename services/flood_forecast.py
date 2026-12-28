@@ -803,12 +803,19 @@ class FloodForecaster:
                 else:
                     risk = 'Low'
 
-                eta_slope = non_tidal_s1 if (is_tidal and tide_delta_exp <= 0.05) else (sl_use if sl_use > 0 else slope)
+                if horizon > 0 and proj_level is not None:
+                    # Align Time-to-next-limit with the actual model-projected trajectory so it never contradicts Predicted level.
+                    eta_slope = (proj_level - level) / float(horizon)
+                else:
+                    # At Now (0h), only estimate a linear crossing ETA if the river itself is actually rising right now.
+                    eta_slope = slope if (slope is not None and slope > 0.02) else 0.0
                 next_thresh, eta_hrs = _next_threshold_eta(level, thresholds, eta_slope)
                 if cat in ('alert', 'warning', 'danger'):
                     eta_text = f'Currently at {cat.title()}' + (f' · {next_thresh.title()} in ~{eta_hrs}h' if next_thresh and eta_hrs else '')
                 elif next_thresh and eta_hrs:
                     eta_text = f'{next_thresh.title()} in ~{eta_hrs} hrs'
+                elif horizon > 0 and thresholds.get('alert') is not None and proj_level >= thresholds['alert']:
+                    eta_text = f'Projected to reach Alert within +{horizon}h'
                 else:
                     eta_text = 'No threshold crossing projected'
 

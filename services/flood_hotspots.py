@@ -425,6 +425,31 @@ def _render_susceptibility_png(score_grid, shade_grid, selangor_mask, mode='comb
     return _encode_rgba_png_bytes(rgba)
 
 
+def _load_station_coords():
+    """Load Selangor JPS station coordinates from SelangorMonitoring.geolibre (Selangor water rows have NULL geom in jps_records)."""
+    coords = {}
+    if not PROJECT_PATH.is_file():
+        return coords
+    try:
+        proj = json.loads(PROJECT_PATH.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return coords
+    for layer in proj.get('layers', []):
+        if layer.get('id') in ('selangor-jps-water', 'selangor-jps-alerts', 'selangor-jps-rain'):
+            for feat in (layer.get('geojson') or {}).get('features', []):
+                props = feat.get('properties') or {}
+                code = str(props.get('Station code') or '').strip().upper()
+                xy = (feat.get('geometry') or {}).get('coordinates')
+                if code and isinstance(xy, list) and len(xy) == 2 and code not in coords:
+                    try:
+                        lo, la = float(xy[0]), float(xy[1])
+                        if 100.75 <= lo <= 102.02 and 2.55 <= la <= 3.94:
+                            coords[code] = (round(lo, 5), round(la, 5))
+                    except (TypeError, ValueError):
+                        pass
+    return coords
+
+
 class FloodHotspotsService:
     """Thread-safe Selangor Flood-Prone Hotspots service combining 30m DEM (HAND + TWI) + PostGIS flood history."""
 
@@ -444,6 +469,7 @@ class FloodHotspotsService:
         self.top_spots = []
         self.history_stats = {'jps_stations': 0, 'news_reports': 0, 'x_reports': 0, 'updated_myt': None}
         self._last_hist_mono = 0.0
+        self._station_coords = _load_station_coords()
 
         try:
             self.terrain = build_or_load_terrain_cache(dem_path=dem_path, cache_path=cache_path)
@@ -472,52 +498,82 @@ class FloodHotspotsService:
         try:
             ctx = conn_fn() if callable(conn_fn) else connect(conn_str, row_factory=dict_row, connect_timeout=4)
             with ctx as conn:
-                # 1. Historical JPS river station Alert/Warning/Danger exceedances (excluding stuck flatline sensors!).
+                # 1. Historical JPS river station Alert/Warning/Danger exceedances (both Selangor water & KL/Putrajaya
+                # territories-water, excluding stuck flatline sensors, -9999 sentinels, and 0.0 placeholder thresholds).
                 jps_rows = conn.execute('''
                     WITH raw AS (
                         SELECT
                             upper(station_code) AS code,
                             max(station_name) AS name,
                             max(district) AS district,
-                            avg(ST_X(geom)) AS lon,
-                            avg(ST_Y(geom)) AS lat,
-                            count(*) AS total_readings,
+                            avg(ST_X(geom)) FILTER (WHERE geom IS NOT NULL) AS lon,
+                            avg(ST_Y(geom)) FILTER (WHERE geom IS NOT NULL) AS lat,
+                            count(*) FILTER (
+                                WHERE (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                  AND (payload->>'waterLevel')::double precision > -50.0
+                                  AND (payload->>'waterLevel')::double precision < 500.0
+                            ) AS total_readings,
+                            extract(epoch FROM (max(observed_at) - min(observed_at))) AS span_sec,
                             min(CASE WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'waterLevel')::double precision > -50.0
+                                      AND (payload->>'waterLevel')::double precision < 500.0
                                      THEN (payload->>'waterLevel')::double precision END) AS min_wl,
                             max(CASE WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'waterLevel')::double precision > -50.0
+                                      AND (payload->>'waterLevel')::double precision < 500.0
                                      THEN (payload->>'waterLevel')::double precision END) AS max_wl,
                             count(DISTINCT CASE
-                                WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'wlth_danger') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_danger')::double precision
+                                WHEN lower(coalesce(payload->>'nationalStatus', '')) = 'danger'
+                                  OR (
+                                      (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'waterLevel')::double precision > -50.0
+                                      AND (payload->>'wlth_danger') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'wlth_danger')::double precision > 0.0
+                                      AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_danger')::double precision
+                                  )
                                 THEN date_trunc('day', observed_at AT TIME ZONE 'Asia/Kuala_Lumpur')
                             END) AS danger_days,
                             count(DISTINCT CASE
-                                WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'wlth_warning') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_warning')::double precision
+                                WHEN lower(coalesce(payload->>'nationalStatus', '')) IN ('warning', 'danger')
+                                  OR (
+                                      (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'waterLevel')::double precision > -50.0
+                                      AND (payload->>'wlth_warning') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'wlth_warning')::double precision > 0.0
+                                      AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_warning')::double precision
+                                  )
                                 THEN date_trunc('day', observed_at AT TIME ZONE 'Asia/Kuala_Lumpur')
                             END) AS warning_days,
                             count(DISTINCT CASE
-                                WHEN (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'wlth_alert') ~ '^-?[0-9]+(\\.[0-9]+)?$'
-                                 AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_alert')::double precision
+                                WHEN lower(coalesce(payload->>'nationalStatus', '')) IN ('alert', 'warning', 'danger')
+                                  OR (
+                                      (payload->>'waterLevel') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'waterLevel')::double precision > -50.0
+                                      AND (payload->>'wlth_alert') ~ '^-?[0-9]+(\\.[0-9]+)?$'
+                                      AND (payload->>'wlth_alert')::double precision > 0.0
+                                      AND (payload->>'waterLevel')::double precision >= (payload->>'wlth_alert')::double precision
+                                  )
                                 THEN date_trunc('day', observed_at AT TIME ZONE 'Asia/Kuala_Lumpur')
                             END) AS alert_days
                         FROM selangor_monitoring.jps_records
                         WHERE feed IN ('water', 'territories-water')
-                          AND geom IS NOT NULL
+                          AND observed_at IS NOT NULL
                           AND coalesce(payload->>'stationStatus', '') NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                         GROUP BY upper(station_code)
                     )
                     SELECT * FROM raw
                     WHERE alert_days > 0
-                      AND NOT (total_readings >= 8 AND coalesce(max_wl - min_wl, 0) <= 0.015)
+                      AND NOT (total_readings >= 8 AND coalesce(span_sec, 0) >= 18 * 3600 AND coalesce(max_wl - min_wl, 0) <= 0.015)
                     ORDER BY danger_days DESC, warning_days DESC, alert_days DESC
                     LIMIT 120
                 ''').fetchall()
                 for r in jps_rows:
-                    if r['lon'] is None or r['lat'] is None:
+                    lo, la = r['lon'], r['lat']
+                    if lo is None or la is None:
+                        xy = self._station_coords.get(r['code'])
+                        if xy is not None:
+                            lo, la = xy
+                    if lo is None or la is None:
                         continue
                     ad = int(r['alert_days'] or 0)
                     wd = int(r['warning_days'] or 0)
@@ -528,8 +584,8 @@ class FloodHotspotsService:
                         'code': r['code'],
                         'name': r['name'] or r['code'],
                         'district': r['district'] or '',
-                        'lon': float(r['lon']),
-                        'lat': float(r['lat']),
+                        'lon': float(lo),
+                        'lat': float(la),
                         'alert_days': ad,
                         'warning_days': wd,
                         'danger_days': dd,

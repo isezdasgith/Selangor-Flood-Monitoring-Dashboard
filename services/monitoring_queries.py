@@ -9,6 +9,7 @@ from monitoring_store import MYT, point, source_time, station_code, station_dist
 
 
 STALE_AFTER = timedelta(minutes=90)
+FUTURE_CLOCK_SKEW = timedelta(minutes=16)
 WATER_THRESHOLDS = ('danger', 'warning', 'alert')
 SEVERITY = {'danger': 3, 'warning': 2, 'alert': 1, 'normal': 0}
 
@@ -23,10 +24,24 @@ def number(value):
 
 def water_thresholds(payload):
     values = {level: number(payload.get('wlth_' + level)) for level in ('normal', *WATER_THRESHOLDS)}
+    # Reject sentinel values (e.g. -9999) and JPS 0.0 unset-threshold placeholders.
+    normal_v = values['normal']
+    if normal_v is not None and (normal_v <= -50.0 or normal_v >= 500.0):
+        values['normal'] = None
+        normal_v = None
+    all_zero = all(values[k] is None or values[k] == 0.0 for k in WATER_THRESHOLDS)
+    for k in WATER_THRESHOLDS:
+        v = values[k]
+        if v is None:
+            continue
+        if v <= -50.0 or v >= 500.0 or (v == 0.0 and (all_zero or normal_v is None or normal_v >= 0.0)):
+            values[k] = None
     # The national feed supplies only the threshold corresponding to its reported status.
     reported = str(payload.get('nationalStatus') or '').strip().lower()
     if reported in values and values[reported] is None:
-        values[reported] = number(payload.get('threshold'))
+        th = number(payload.get('threshold'))
+        if th is not None and -50.0 < th < 500.0 and th != 0.0:
+            values[reported] = th
     return values
 
 
@@ -44,12 +59,14 @@ def snapshot_record(row, metric, now):
     local_time = observed.astimezone(MYT) if observed else None
     restricted = restricted_status(row, metric)
     freshness = restricted or ('current' if observed else 'missing_time')
-    if freshness == 'current' and not now - STALE_AFTER <= observed <= now:
+    if freshness == 'current' and not now - STALE_AFTER <= observed <= now + FUTURE_CLOCK_SKEW:
         freshness = 'stale' if observed < now else 'future_timestamp'
     record = {'station_code': station_code(row), 'station_name': row.get('stationName'),
               'observed_at_myt': local_time, 'freshness': freshness}
     if metric == 'water':
         level = number(row.get('waterLevel'))
+        if level is not None and (level <= -50.0 or level >= 500.0):
+            level = None
         if freshness == 'current' and level is None:
             record['freshness'] = 'missing_reading'
         thresholds = water_thresholds(row)

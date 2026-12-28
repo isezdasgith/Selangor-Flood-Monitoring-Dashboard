@@ -500,10 +500,13 @@ class MonitoringStore:
                 WITH readings AS (
                     SELECT upper(station_code) AS station_code, station_name, district, observed_at,
                            CASE WHEN trim(payload ->> 'waterLevel') ~ '^[+-]?([0-9]{1,12}([.][0-9]{1,12})?|[.][0-9]{1,12})$'
+                                 AND trim(payload ->> 'waterLevel')::double precision > -50.0
+                                 AND trim(payload ->> 'waterLevel')::double precision < 500.0
                                 THEN trim(payload ->> 'waterLevel')::double precision END AS metres
                     FROM selangor_monitoring.jps_records
                     WHERE feed IN ('water', 'territories-water') AND station_code <> ''
                         AND observed_at >= %s AND observed_at <= %s
+                        AND upper(trim(coalesce(payload ->> 'stationStatus', ''))) NOT IN ('0', '2', '3', 'OFF', 'OFFLINE')
                 ), per_day AS (
                     SELECT station_code, district, (observed_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date AS day,
                            (array_agg(station_name ORDER BY observed_at DESC, station_name))[1] AS station_name,
@@ -541,12 +544,17 @@ class MonitoringStore:
                            ST_X(geom) AS lon,
                            ST_Y(geom) AS lat,
                            CASE WHEN trim(payload ->> 'waterLevel') ~ '^[+-]?([0-9]{1,12}([.][0-9]{1,12})?|[.][0-9]{1,12})$'
+                                 AND trim(payload ->> 'waterLevel')::double precision > -50.0
+                                 AND trim(payload ->> 'waterLevel')::double precision < 500.0
                                 THEN trim(payload ->> 'waterLevel')::double precision END AS wl,
                            CASE WHEN trim(payload ->> 'wlth_alert') ~ '^[+-]?([0-9]{1,12}([.][0-9]{1,12})?|[.][0-9]{1,12})$'
+                                 AND trim(payload ->> 'wlth_alert')::double precision > 0.0
                                 THEN trim(payload ->> 'wlth_alert')::double precision END AS th_alert,
                            CASE WHEN trim(payload ->> 'wlth_warning') ~ '^[+-]?([0-9]{1,12}([.][0-9]{1,12})?|[.][0-9]{1,12})$'
+                                 AND trim(payload ->> 'wlth_warning')::double precision > 0.0
                                 THEN trim(payload ->> 'wlth_warning')::double precision END AS th_warning,
                            CASE WHEN trim(payload ->> 'wlth_danger') ~ '^[+-]?([0-9]{1,12}([.][0-9]{1,12})?|[.][0-9]{1,12})$'
+                                 AND trim(payload ->> 'wlth_danger')::double precision > 0.0
                                 THEN trim(payload ->> 'wlth_danger')::double precision END AS th_danger,
                            lower(trim(coalesce(payload ->> 'nationalStatus', ''))) AS nat_status
                     FROM selangor_monitoring.jps_records
@@ -591,6 +599,8 @@ class MonitoringStore:
                            max(wl) FILTER (WHERE sev_rank >= %s) AS peak_water_level_m,
                            max(margin_m) FILTER (WHERE sev_rank >= %s) AS peak_margin_m,
                            max(observed_at) FILTER (WHERE sev_rank >= %s) AS last_exceeded_at,
+                           min(wl) AS min_wl_all,
+                           max(wl) AS max_wl_all,
                            min(observed_at) AS first_observed_at,
                            max(observed_at) AS last_observed_at
                     FROM classified
@@ -616,6 +626,11 @@ class MonitoringStore:
                            last_exceeded_at
                     FROM per_station
                     WHERE exceeded_readings > 0
+                      AND NOT (
+                          total_readings >= 8
+                          AND extract(epoch FROM (last_observed_at - first_observed_at)) >= 18 * 3600
+                          AND coalesce(max_wl_all - min_wl_all, 0) <= 0.015
+                      )
                     ORDER BY days_at_or_above DESC, exceeded_pct DESC, danger_readings DESC, warning_readings DESC, exceeded_readings DESC, station_code
                     LIMIT %s
                 )
