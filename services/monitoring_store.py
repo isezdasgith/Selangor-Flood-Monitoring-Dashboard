@@ -383,9 +383,9 @@ class MonitoringStore:
             rows = database.execute('''
                 SELECT report_id, report
                 FROM selangor_monitoring.pothole_reports
-                WHERE published_at >= %s
+                WHERE (%s::timestamptz IS NULL OR published_at >= %s::timestamptz)
                 ORDER BY published_at DESC, report_id DESC
-            ''', (since,)).fetchall()
+            ''', (since, since)).fetchall()
             return [row['report'] for row in rows]
 
     def recent_water_series(self, since, until):

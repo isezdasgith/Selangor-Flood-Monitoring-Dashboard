@@ -121,19 +121,25 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/threshold-ranking', filters));
   server.registerTool('visualize_on_map', {
-    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "flood_forecast" (turn on the experimental 1-6h flood risk forecast layer), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast, floodForecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
+    description: 'Build a Visualize on map button for the GeoLibre dashboard. Modes: "top_rain" (highlight wettest gauges), "water_alerts" (highlight gauges at/above alert/warning/danger), "flood_forecast" (turn on the experimental 1-6h flood risk forecast layer), "potholes" (plot pothole reports on the map — set include_historical: true to plot ALL saved potholes including archived >14d historical reports, distinguished by colour from recent <=14d pins), "focus" (zoom to a district or ALL and switch specific layers: rain, water, alerts, sirens, sirenStations, news, social, potholes, cameras, forecast, floodForecast), or "stations" (highlight 1-8 exact station codes). Copy the returned map_action verbatim onto its own line in the final answer.',
     inputSchema: z.object({
-      mode: z.enum(['top_rain', 'water_alerts', 'flood_forecast', 'focus', 'stations']),
+      mode: z.enum(['top_rain', 'water_alerts', 'flood_forecast', 'potholes', 'focus', 'stations']),
       district: district.optional(),
       layers: z.array(z.enum(['rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast', 'floodForecast'])).max(11).optional(),
       period: z.enum(['hour', 'today']).optional(),
       threshold: z.enum(['alert', 'warning', 'danger']).optional(),
       horizon: z.enum(['0', '1', '3', '6']).optional(),
+      include_historical: z.boolean().optional(),
       limit: z.number().int().min(1).max(10).optional(),
       metric: observationMetric,
       stations: z.array(z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i)).min(1).max(8).optional(),
     }),
-  }, ({ layers, stations, ...filters }) => records('/api/map-visualize', { ...filters, layer: layers, station: stations }));
+  }, ({ layers, stations, include_historical, ...filters }) => records('/api/map-visualize', {
+    ...filters,
+    layer: layers,
+    station: stations,
+    ...(include_historical !== undefined ? { include_historical: include_historical ? '1' : '0' } : {}),
+  }));
   server.registerTool('flood_risk_forecast', {
     description: 'Compute the dashboard’s tide-aware experimental short-term (Now, +1h, +3h, or +6h) hybrid flood risk nowcast across Selangor, Kuala Lumpur, and Putrajaya purely from live JPS telemetry (water-level rise rates, MFD confirmation, IDW local rain, 7-day API, Port Klang astronomical tide coupling for 23 coastal gauges, incoming Storm Watch rain, upstream-to-downstream basin waves, and v2 split ML models). Also returns live port_klang_tide status and chronological holdout model_verification metrics (RMSE, skill %, alert precision/recall). Always label results clearly as an experimental nowcast separate from official JPS/METMalaysia warnings.',
     inputSchema: z.object({
@@ -161,7 +167,7 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/flood-hotspots', filters));
   server.registerTool('pothole_reports', {
-    description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts.',
+    description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts, including older archived (>14d) historical potholes. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts. Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button that plots ALL matching potholes (including historical >14d reports).',
     inputSchema: z.object({
       district: district.optional(),
       place: z.string().trim().min(2).max(100).optional(),

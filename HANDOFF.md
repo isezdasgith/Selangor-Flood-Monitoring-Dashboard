@@ -1,6 +1,6 @@
 # Selangor Flood Monitoring Dashboard — Complete Technical & Project Handoff
 
-**Last updated:** 22 December 2026 (Malaysia Time, UTC+8)  
+**Last updated:** 28 December 2026 (Malaysia Time, UTC+8)  
 **GitHub repository:** `https://github.com/isezdasgith/Selangor-Flood-Monitoring-Dashboard` (branch `main`)  
 **Workspace root:** `D:\Downloads\GeoLibre`  
 **Active project directory:** `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`
@@ -23,7 +23,7 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
 2. **Live Multi-Source Flood & Hazard Intelligence (2-Stage AI Filtered)**
    - **Online Flood News (`Flood_News_Collector.py`):** Polls news feeds every 15 minutes, geolocates Selangor/KL/Putrajaya places, applies 2-stage AI relevance filtering, and displays pins (7d) + area outlines (72h).
    - **Social Media News — X (`X_Flood_Collector.py`):** Automatic hourly multilingual (EN / BM / ZH) X flood collector across 8 region query groups with a persisted 100-post/day MYT budget cap (4 waves of 25 at `00:00`, `06:00`, `12:00`, `18:00` MYT) stored in PostgreSQL `feed_state` (`x_flood_state`).
-   - **Pothole & Road Hazard Monitoring (`Pothole_Collector.py`, `pothole_panel.js`):** Collects X pothole reports + accepts direct community photo uploads via **`Report Pothole`** (`POST /full/potholes/report`) verified by **Gemini Vision** (`ai_confidence`, `ai_reason`, `severity`), stored with photo bytes in `selangor_monitoring.pothole_reports`.
+   - **Pothole & Road Hazard Monitoring (`Pothole_Collector.py`, `pothole_panel.js`):** Collects X pothole reports + accepts direct community photo uploads via **`Report Pothole`** (`POST /full/potholes/report`) verified by **Gemini Vision** (`ai_confidence`, `ai_reason`, `severity`), stored permanently in `selangor_monitoring.pothole_reports`. Default map layer shows the last 14 days (`POTHOLE_DAYS = 14`); `/full/potholes.geojson?historical=1` and Ask Hermes **`Visualize on map · All potholes incl. historical`** plot all archived potholes (colour-coding Recent ≤14d in amber/red/yellow vs. Historical >14d in purple with clickable popups).
    - **Shared Gemini Free-Tier Rate Pacer (`services/gemini_rate_limit.py`, 21 Dec 2026):** Coordinates all Gemini API requests across `Flood_News_Collector.py`, `X_Flood_Collector.py`, and `Pothole_Collector.py` (`5.5s` spacing for Flash Lite `≤ 11 RPM`, `13s` for Flash `≤ 4.6 RPM`, `65s` cooldown on HTTP 429, plus `priority=True` `1.5s` fast slot for live community pothole uploads) to prevent AI Studio free-tier RPM spikes.
 
 3. **30m ESA Copernicus GLO-30 DEM & 3D Elevation Layer (`selangor_dem.py`, `dem_control.js`)**

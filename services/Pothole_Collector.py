@@ -574,9 +574,12 @@ def build_demo_potholes(clock=x_flood.now):
     ]
 
 
-def map_features(reports, *, public_origin='', as_of=None):
+def map_features(reports, *, public_origin='', as_of=None, include_historical=False, district=None):
     as_of = as_of or x_flood.now()
     cutoff = as_of - timedelta(days=POTHOLE_DAYS)
+    dist_filter = str(district or '').strip().upper()
+    if dist_filter in ('', 'ALL'):
+        dist_filter = ''
     features = []
     for item in reports:
         coords = item.get('coordinates')
@@ -585,11 +588,15 @@ def map_features(reports, *, public_origin='', as_of=None):
         lon, lat = point(coords[0], coords[1])
         if lon is None or lat is None:
             continue
+        item_dist = str(item.get('district') or 'Selangor').strip()
+        if dist_filter and item_dist.upper() != dist_filter:
+            continue
         published = x_flood.parse_time(item['published']).astimezone(MYT)
-        if published < cutoff:
+        is_historical = published < cutoff
+        if is_historical and not include_historical:
             continue
         severity = item.get('severity') or 'Unverified'
-        color = SEVERITY_COLORS.get(severity, SEVERITY_COLORS['Unverified'])
+        color = '#a855f7' if is_historical else SEVERITY_COLORS.get(severity, SEVERITY_COLORS['Unverified'])
         raw_url = str(item.get('url') or '').strip()
         if raw_url.startswith('/full/pothole-photo/'):
             raw_url = '/map/pothole-photo/' + raw_url.removeprefix('/full/pothole-photo/')
@@ -602,7 +609,7 @@ def map_features(reports, *, public_origin='', as_of=None):
         source_label = 'Community photo report' if item.get('source_kind') == 'community' else 'X (Social Media) · unverified'
         props = {
             'Location': item.get('road_name') or item.get('district') or 'Selangor road',
-            'District': item.get('district') or 'Selangor',
+            'District': item_dist,
             'Verification': item.get('verification_status') or 'Unverified',
             'Severity': severity,
             'Headline': item.get('headline') or 'Reported pothole',
@@ -610,11 +617,13 @@ def map_features(reports, *, public_origin='', as_of=None):
             'Language': x_flood.LANGUAGE_LABELS.get(item.get('language') or 'unknown', 'Unspecified'),
             'Reported (MYT)': published.strftime('%d %b %Y, %H:%M MYT'),
             'Report age': age_label,
+            'Archive status': 'Historical (>14d archived)' if is_historical else 'Recent (≤14d)',
+            'is_historical': is_historical,
             'Location precision': item.get('precision') or 'Approximate',
             'Source': source_label,
             'marker-color': color,
             'fill': color,
-            'stroke': '#1f1305',
+            'stroke': '#2e1065' if is_historical else '#1f1305',
         }
         if item.get('ai_confidence') is not None:
             props['AI confidence'] = f"{item['ai_confidence']}%"
@@ -799,15 +808,22 @@ class PotholeCollector:
             self.status = text
         print(f'Potholes: {text}', flush=True)
 
-    def current_reports(self):
+    def current_reports(self, include_historical=False):
         if self.demo:
             return list(self.demo_items)
         if self.store is None:
             return []
-        return self.store.recent_potholes(utc_now() - timedelta(days=POTHOLE_DAYS))
+        since = None if include_historical else (utc_now() - timedelta(days=POTHOLE_DAYS))
+        return self.store.recent_potholes(since)
 
-    def geojson(self, public_origin=''):
-        return map_features(self.current_reports(), public_origin=public_origin, as_of=self.clock())
+    def geojson(self, public_origin='', *, include_historical=False, district=None):
+        return map_features(
+            self.current_reports(include_historical=include_historical),
+            public_origin=public_origin,
+            as_of=self.clock(),
+            include_historical=include_historical,
+            district=district,
+        )
 
     def get_photo(self, report_id):
         if self.demo:

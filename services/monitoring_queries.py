@@ -373,8 +373,12 @@ def water_alerts_overview(store, min_level, now, district=None, limit=15):
 VALID_VIZ_LAYERS = ('rain', 'water', 'alerts', 'sirens', 'sirenStations', 'news', 'social', 'potholes', 'cameras', 'forecast', 'floodForecast')
 
 
-def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None, horizon=3):
+def map_visualize_action(mode, *, district=None, layers=None, period='hour', min_level='alert', limit=5, metric='rain', stations=None, horizon=3, include_historical=False):
     district_token = district.replace(' ', '_') if district else 'ALL'
+    if mode == 'potholes':
+        scope = 'all' if include_historical else 'recent'
+        return {'mode': mode, 'district': district or 'ALL', 'include_historical': bool(include_historical),
+                'map_action': f'[[viz:potholes:{district_token}:{scope}]]'}
     if mode == 'flood_forecast':
         h = int(horizon) if str(horizon or '3') in ('0', '1', '3', '6') else 3
         return {'mode': mode, 'horizon': h, 'district': district or 'ALL',
@@ -397,4 +401,4 @@ def map_visualize_action(mode, *, district=None, layers=None, period='hour', min
         layer_token = ','.join(dict.fromkeys(clean_layers)) if clean_layers else 'rain,news,social'
         return {'mode': mode, 'district': district or 'ALL', 'layers': layer_token.split(','),
                 'map_action': f'[[viz:focus:{district_token}:{layer_token}]]'}
-    raise ValueError('Choose visualization mode top_rain, water_alerts, focus, or stations.')
+    raise ValueError('Choose visualization mode top_rain, water_alerts, flood_forecast, potholes, focus, or stations.')

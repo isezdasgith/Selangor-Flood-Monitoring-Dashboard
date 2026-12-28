@@ -188,6 +188,12 @@
       const district = focus[1].replace(/_/g, ' ').toUpperCase();
       const layers = focus[2].split(',').filter(Boolean);
       const areaLabel = district === 'ALL' ? 'Selangor' : district.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+      if (layers.length === 1 && layers[0].toLowerCase() === 'potholes') {
+        return {
+          spec: { type: 'potholes', district, includeHistorical: true },
+          label: `Visualize on map · All potholes incl. historical${district === 'ALL' ? '' : ` · ${areaLabel}`}`,
+        };
+      }
       return {
         spec: { type: 'focus', district, layers },
         label: `Visualize on map · ${areaLabel}`,
@@ -212,10 +218,214 @@
         label: `Visualize on map · Flood forecast (${hLabel}${areaLabel})`,
       };
     }
+    const potholes = /^\[\[viz:potholes:([A-Z_]{2,40}):(all|recent)\]\]$/i.exec(token);
+    if (potholes) {
+      const district = potholes[1].replace(/_/g, ' ').toUpperCase();
+      const includeHistorical = potholes[2].toLowerCase() === 'all';
+      const areaLabel = district === 'ALL' ? '' : ` · ${district.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase())}`;
+      return {
+        spec: { type: 'potholes', district, includeHistorical },
+        label: includeHistorical
+          ? `Visualize on map · All potholes incl. historical${areaLabel}`
+          : `Visualize on map · Recent potholes 14d${areaLabel}`,
+      };
+    }
     return null;
   }
 
+  const HP_SRC_ID = 'selangor-hermes-potholes-src';
+  const HP_HALO_ID = 'selangor-hermes-potholes-halo';
+  const HP_DOT_ID = 'selangor-hermes-potholes-dots';
+  let hpPopupEl = null;
+  let hpClickBoundMap = null;
+
+  function ensureHpPopup() {
+    if (hpPopupEl && document.contains(hpPopupEl)) return hpPopupEl;
+    if (!document.getElementById('selangor-hermes-pothole-style')) {
+      const st = document.createElement('style');
+      st.id = 'selangor-hermes-pothole-style';
+      st.textContent = `
+        #selangor-hermes-pothole-popup[hidden] { display: none !important; }
+        #selangor-hermes-pothole-popup {
+          position: fixed;
+          z-index: 1006;
+          max-width: 19rem;
+          padding: 9px 11px;
+          border-radius: 10px;
+          border: 1px solid rgba(168, 85, 247, 0.55);
+          background: rgba(11, 18, 32, 0.96);
+          backdrop-filter: blur(8px);
+          color: #e2e8f0;
+          font: 11px/1.45 system-ui, -apple-system, sans-serif;
+          box-shadow: 0 12px 30px rgba(0, 0, 0, 0.62);
+        }
+        #selangor-hermes-pothole-popup .hp-head {
+          display: flex;
+          justify-content: space-between;
+          align-items: flex-start;
+          gap: 8px;
+          margin-bottom: 4px;
+        }
+        #selangor-hermes-pothole-popup .hp-head strong { color: #f8fafc; font-size: 11.8px; }
+        #selangor-hermes-pothole-popup .hp-close {
+          border: none; background: transparent; color: #94a3b8; cursor: pointer; font-size: 14px; line-height: 1; padding: 0;
+        }
+        #selangor-hermes-pothole-popup .hp-close:hover { color: #ffffff; }
+        #selangor-hermes-pothole-popup .hp-pill {
+          display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 700; margin-bottom: 4px;
+        }
+        #selangor-hermes-pothole-popup .hp-recent { background: rgba(249,115,22,0.22); border: 1px solid rgba(251,146,60,0.55); color: #fdba74; }
+        #selangor-hermes-pothole-popup .hp-hist { background: rgba(168,85,247,0.24); border: 1px solid rgba(192,132,252,0.55); color: #e9d5ff; }
+        #selangor-hermes-pothole-popup a { color: #93c5fd; text-decoration: underline; }
+      `;
+      (document.head || document.documentElement).appendChild(st);
+    }
+    hpPopupEl = document.createElement('div');
+    hpPopupEl.id = 'selangor-hermes-pothole-popup';
+    hpPopupEl.hidden = true;
+    (document.fullscreenElement || document.webkitFullscreenElement || document.body || document.documentElement).appendChild(hpPopupEl);
+    return hpPopupEl;
+  }
+
+  function clearHermesPotholesOverlay() {
+    if (hpPopupEl) hpPopupEl.hidden = true;
+    const map = window.__selangorDashboardViz?.getMap?.();
+    if (!map) return;
+    try {
+      for (const lid of [HP_DOT_ID, HP_HALO_ID]) {
+        if (map.getLayer?.(lid)) map.removeLayer(lid);
+      }
+      if (map.getSource?.(HP_SRC_ID)) map.removeSource(HP_SRC_ID);
+    } catch {}
+  }
+
+  function showHpPopup(props, pointPx, canvasRect) {
+    const el = ensureHpPopup();
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const isHist = props.is_historical === true || props.is_historical === 'true';
+    const badgeCls = isHist ? 'hp-hist' : 'hp-recent';
+    const badgeTxt = isHist ? 'Historical (>14d archived)' : 'Recent (≤14d)';
+    const link = props['View photo or post'];
+    const conf = props['AI confidence'] ? ` · AI ${esc(props['AI confidence'])}` : '';
+    el.innerHTML =
+      `<div class="hp-head"><strong>${esc(props.Location || 'Reported pothole')}</strong><button type="button" class="hp-close" aria-label="Close">×</button></div>` +
+      `<span class="hp-pill ${badgeCls}">${badgeTxt}</span>` +
+      `<div style="color:#cbd5e1;">${esc(props.District || 'Selangor')} · <strong>${esc(props.Severity || 'Unverified')}</strong> (${esc(props.Verification || 'Unverified')}${conf})</div>` +
+      `<div style="color:#94a3b8;font-size:10px;">${esc(props['Reported (MYT)'] || '')} (${esc(props['Report age'] || '')}) · ${esc(props.Source || '')}</div>` +
+      (props.Headline ? `<div style="margin-top:4px;color:#e2e8f0;">${esc(props.Headline)}</div>` : '') +
+      (link ? `<div style="margin-top:4px;"><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">View photo or post ↗</a></div>` : '');
+    el.hidden = false;
+    el.querySelector('.hp-close')?.addEventListener('click', () => { el.hidden = true; });
+    const sx = (canvasRect?.left || 0) + pointPx.x;
+    const sy = (canvasRect?.top || 0) + pointPx.y;
+    const w = el.offsetWidth || 260;
+    const h = el.offsetHeight || 130;
+    el.style.left = `${Math.round(Math.max(10, Math.min(window.innerWidth - w - 10, sx + 14)))}px`;
+    el.style.top = `${Math.round(Math.max(10, Math.min(window.innerHeight - h - 10, sy - h - 14)))}px`;
+  }
+
+  async function showHermesPotholesOnMap(spec) {
+    const map = window.__selangorDashboardViz?.getMap?.();
+    if (!map) {
+      status.textContent = 'The map is still loading. Try Visualize on map again shortly.';
+      return;
+    }
+    window.__selangorDashboardViz?.clear?.();
+    clearHermesPotholesOverlay();
+    const qs = new URLSearchParams();
+    if (spec.includeHistorical) qs.set('historical', '1');
+    if (spec.district && spec.district !== 'ALL') qs.set('district', spec.district);
+    status.textContent = 'Loading pothole locations onto the map…';
+    try {
+      const res = await fetch(`/full/potholes.geojson?${qs.toString()}`, { cache: 'no-store' });
+      const fc = await res.json();
+      const rawFeats = Array.isArray(fc?.features) ? fc.features : [];
+      if (!rawFeats.length) {
+        status.textContent = 'No saved pothole locations matched that filter.';
+        if (clearViz) clearViz.hidden = true;
+        return;
+      }
+      // Slightly fan out stacked pins sharing identical coordinates so every report is individually visible & clickable.
+      const seenCoord = new Map();
+      const features = rawFeats.map((feat) => {
+        const [lon, lat] = feat.geometry?.coordinates || [0, 0];
+        const key = `${lon.toFixed(5)},${lat.toFixed(5)}`;
+        const count = seenCoord.get(key) || 0;
+        seenCoord.set(key, count + 1);
+        if (count === 0) return feat;
+        const ang = (count - 1) * 1.35 + 0.55;
+        const dist = 0.0014 * Math.ceil(count / 6);
+        return {
+          ...feat,
+          geometry: { type: 'Point', coordinates: [lon + Math.cos(ang) * dist, lat + Math.sin(ang) * dist] },
+        };
+      });
+      const data = { type: 'FeatureCollection', features };
+      map.addSource(HP_SRC_ID, { type: 'geojson', data });
+      map.addLayer({
+        id: HP_HALO_ID,
+        type: 'circle',
+        source: HP_SRC_ID,
+        paint: {
+          'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 14, 15],
+          'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
+          'circle-opacity': ['case', ['==', ['get', 'is_historical'], true], 0.26, 0.30],
+          'circle-blur': 0.55,
+        },
+      });
+      map.addLayer({
+        id: HP_DOT_ID,
+        type: 'circle',
+        source: HP_SRC_ID,
+        paint: {
+          'circle-radius': ['case', ['==', ['get', 'is_historical'], true], 7, 8],
+          'circle-color': ['coalesce', ['get', 'marker-color'], '#f97316'],
+          'circle-stroke-color': ['case', ['==', ['get', 'is_historical'], true], '#f3e8ff', '#ffffff'],
+          'circle-stroke-width': 2.2,
+        },
+      });
+      if (hpClickBoundMap !== map) {
+        hpClickBoundMap = map;
+        map.on('click', HP_DOT_ID, (ev) => {
+          const f = ev.features?.[0];
+          if (!f) return;
+          showHpPopup(f.properties || {}, ev.point, map.getCanvas?.()?.getBoundingClientRect?.());
+        });
+        map.on('mouseenter', HP_DOT_ID, () => { try { map.getCanvas().style.cursor = 'pointer'; } catch {} });
+        map.on('mouseleave', HP_DOT_ID, () => { try { map.getCanvas().style.cursor = ''; } catch {} });
+      }
+      // Fit map smoothly around all plotted potholes.
+      let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
+      for (const f of features) {
+        const [lo, la] = f.geometry.coordinates;
+        if (lo < minLon) minLon = lo;
+        if (lo > maxLon) maxLon = lo;
+        if (la < minLat) minLat = la;
+        if (la > maxLat) maxLat = la;
+      }
+      if (features.length === 1) {
+        map.easeTo?.({ center: [minLon, minLat], zoom: 13.5, duration: 750 });
+      } else {
+        map.fitBounds?.([[minLon, minLat], [maxLon, maxLat]], { padding: 72, maxZoom: 13.2, duration: 750 });
+      }
+      const histCount = features.filter((f) => f.properties?.is_historical).length;
+      const recentCount = features.length - histCount;
+      status.textContent = spec.includeHistorical
+        ? `Showing all ${features.length} saved potholes (${recentCount} recent orange/red · ${histCount} historical >14d purple). Click any pin for details.`
+        : `Showing ${features.length} recent potholes (≤14d). Click any pin for details.`;
+      if (clearViz) clearViz.hidden = false;
+      if (matchMedia('(max-width: 899px)').matches) showChat(false);
+    } catch {
+      status.textContent = 'Could not load pothole locations onto the map.';
+    }
+  }
+
   function runMapViz(spec) {
+    if (spec?.type === 'potholes') {
+      void showHermesPotholesOnMap(spec);
+      return;
+    }
+    clearHermesPotholesOverlay();
     const bridge = window.__selangorDashboardViz;
     if (!bridge?.apply) {
       status.textContent = 'The map visualization plugin is still loading. Try again shortly.';
@@ -323,12 +533,14 @@
     conversation.length = 0;
     log.querySelectorAll('.hermes-message').forEach((entry) => entry.remove());
     window.__selangorDashboardViz?.clear?.();
+    clearHermesPotholesOverlay();
     if (clearViz) clearViz.hidden = true;
     status.textContent = '';
     input.focus();
   });
   clearViz?.addEventListener('click', () => {
     window.__selangorDashboardViz?.clear?.();
+    clearHermesPotholesOverlay();
     clearViz.hidden = true;
     status.textContent = 'Cleared map highlights.';
   });

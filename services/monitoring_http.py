@@ -283,11 +283,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError:
             self.json({'error': 'Invalid pothole submission JSON.'}, status=400)
 
-    def pothole_map(self, public_origin=''):
+    def pothole_map(self, public_origin='', query=''):
         if self.server.pothole_collector is None:
             self.json({'type': 'FeatureCollection', 'features': []}, geo=True)
             return
-        self.json(self.server.pothole_collector.geojson(public_origin=public_origin), geo=True)
+        params = parse_qs(query, max_num_fields=6) if query else {}
+        inc_hist = (
+            params.get('historical', ['0'])[0].strip().lower() in ('1', 'true', 'yes', 'all')
+            or params.get('days', [''])[0].strip().lower() == 'all'
+        )
+        district = params.get('district', [''])[0].strip() or None
+        self.json(
+            self.server.pothole_collector.geojson(
+                public_origin=public_origin,
+                include_historical=inc_hist,
+                district=district,
+            ),
+            geo=True,
+        )
 
     def flood_forecast_map(self, kind, query=''):
         if self.server.flood_forecaster is None:
@@ -641,7 +654,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif resource in LOCAL_FORECAST_MAP:
             self.flood_forecast_map(LOCAL_FORECAST_MAP[resource], query)
         elif resource == '/potholes.geojson':
-            self.pothole_map(public_origin=self.full_web_origin())
+            self.pothole_map(public_origin=self.full_web_origin(), query=query)
         elif resource.startswith('/pothole-photo/'):
             self.send_pothole_photo(resource.removeprefix('/pothole-photo/'))
         elif resource == '/index.html' and (self.server.web_dist / 'index.html').is_file():
@@ -744,7 +757,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == '/api/forecast-accuracy':
             self.forecast_accuracy_query()
         elif path == '/map/potholes.geojson':
-            self.pothole_map(public_origin=self.full_web_origin())
+            self.pothole_map(public_origin=self.full_web_origin(), query=query)
         elif path.startswith('/map/pothole-photo/'):
             self.send_pothole_photo(path.removeprefix('/map/pothole-photo/'))
         else:
@@ -771,7 +784,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path in LOCAL_FORECAST_MAP:
             self.flood_forecast_map(LOCAL_FORECAST_MAP[path], query)
         elif path == '/potholes.geojson':
-            self.pothole_map(public_origin=f'http://127.0.0.1:{PUBLIC_PORT}')
+            self.pothole_map(public_origin=f'http://127.0.0.1:{PUBLIC_PORT}', query=query)
         elif path == '/api/jps-stations':
             args = parse_qs(query, max_num_fields=4)
             text = args.get('query', [''])[0].strip()
@@ -835,9 +848,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             source_kind = args.get('source_kind', [''])[0].strip().lower() or None
             if source_kind is not None and source_kind not in {'community', 'x_social'}:
                 raise ValueError('Choose source_kind community or x_social.')
+            district_token = district.replace(' ', '_') if district else 'ALL'
             self.json({
                 'rows': store.pothole_query(start, end, limit, district=district, place=place,
                                             severity=severity, source_kind=source_kind),
+                'map_action': f'[[viz:potholes:{district_token}:all]]',
+                'note': 'Copy map_action verbatim onto its own line to give the visitor a Visualize on map button that plots BOTH recent (<=14d) and historical (>14d archived) potholes.',
             })
         elif path in DASHBOARD_QUERY_PATHS:
             self.dashboard_query(path, query)
@@ -947,9 +963,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             limit = int(args.get('limit', ['5'])[0])
             metric = args.get('metric', ['rain'])[0].strip().lower()
             horizon = args.get('horizon', ['3'])[0].strip()
+            inc_hist = args.get('include_historical', ['0'])[0].strip().lower() in ('1', 'true', 'yes', 'all')
             self.json(map_visualize_action(
                 mode, district=district, layers=layers, period=period, min_level=min_level,
                 limit=limit, metric=metric, stations=stations, horizon=horizon,
+                include_historical=inc_hist,
             ))
         else:
             metric = args.get('metric', [None])[0]

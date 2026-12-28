@@ -270,6 +270,7 @@
       'selangor-hotspots-card',
       'selangor-pothole-backdrop',
       'selangor-pothole-pick-banner',
+      'selangor-hermes-pothole-popup',
     ];
 
     const syncFullscreenHost = () => {
