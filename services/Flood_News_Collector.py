@@ -11,12 +11,14 @@ import time
 import unicodedata
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 
 PORT = 8772
@@ -42,6 +44,37 @@ SOURCES = {
     'The Star': ('https://www.thestar.com.my/metro/metro-news', 'https://www.thestar.com.my/news/nation'),
     'Utusan Malaysia': ('https://www.utusan.com.my/category/nasional/tragedi/', 'https://www.utusan.com.my/tag/banjir/'),
 }
+GOOGLE_NEWS_RSS_FEEDS = (
+    ('BM', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
+        'q': '(banjir OR "banjir kilat" OR "dinaiki air") Selangor when:7d',
+        'hl': 'ms', 'gl': 'MY', 'ceid': 'MY:ms',
+    })),
+    ('EN', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
+        'q': '("flash flood" OR flooding OR flooded) Selangor when:7d',
+        'hl': 'en-MY', 'gl': 'MY', 'ceid': 'MY:en',
+    })),
+    ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/central'),
+    ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/society'),
+)
+ZH_NEWS_IMPACT = re.compile(r'(?:突发水灾|闪电水灾|发生水灾|严重水灾|水灾|淹水|水淹|道路积水|严重积水|积水|河水泛滥)')
+ZH_NEWS_ADVISORY = re.compile(
+    r'(?:预计|预测|警报|警告|预警|防范|演习|模拟|治水计划|防洪工程|拨款|已退水|退水了|没有水灾|无水灾|'
+    r'援助|捐款|赈灾|筹款|慰问|印尼|泰国|菲律宾|越南|日本|尼泊尔|中国)'
+)
+ZH_NEWS_OUT_OF_STATE = re.compile(r'(?:吉兰丹|登嘉楼|彭亨|柔佛|槟城|霹雳|吉打|玻璃市|森美兰|马六甲|沙巴|砂拉越|吉隆坡|布城|纳闽)')
+ZH_NEWS_PLACE_MAP = {
+    '巴生港口': 'Pelabuhan Klang', '巴生': 'Klang', '莎阿南': 'Shah Alam', '沙亚南': 'Shah Alam',
+    '实达阿南': 'Setia Alam', '八打灵再也': 'Petaling Jaya', '八打灵': 'Petaling', '梳邦再也': 'Subang Jaya',
+    '双溪毛糯': 'Sungai Buloh', '蒲种': 'Puchong', '双威': 'Bandar Sunway', '哥打白沙罗': 'Kota Damansara',
+    '加埔': 'Kapar', '中路': 'Kampong Meru', '班达马兰': 'Kampong Pendamaran', '太子园': 'Taman Sri Muda',
+    '鹅唛': 'Gombak', '士拉央': 'Kampong Selayang', '黑风洞': 'Batu Caves', '万挠': 'Rawang',
+    '新古毛': 'Kuala Kubu Baharu', '乌鲁雪兰莪': 'Hulu Selangor', '乌雪': 'Hulu Selangor', '峇冬加里': 'Batang Kali',
+    '安邦': 'Kuala Ampang', '加影': 'Kajang', '士毛月': 'Semenyih', '万宜': 'Bangi', '无拉港': 'Kampung Baru Balakong',
+    '沙登': 'Serdang', '史里肯邦安': 'Seri Kembangan', '乌鲁冷岳': 'Hulu Langat', '乌冷': 'Hulu Langat',
+    '万津': 'Banting', '仁嘉隆': 'Jenjarum', '瓜拉冷岳': 'Kuala Langat', '雪邦': 'Sepang',
+    '赛城': 'Cyberjaya', '龙溪': 'Dengkil', '瓜拉雪兰莪': 'Kuala Selangor', '瓜雪': 'Kuala Selangor',
+    '适耕庄': 'Sekinchan', '沙白安南': 'Sabak Bernam', '大港': 'Sungai Besar',
+}
 ARTICLE_BODY = {
     'Sinar Harian': ('div', 'id', 'articleText'),
     'The Star': ('div', 'id', 'story-body'),
@@ -64,6 +97,8 @@ ADVISORY = re.compile(
     r'\b(?:ramalan|forecast|simulasi|simulation|berpotensi|potential|'
     r'kesiapsiagaan|preparedness|siap\s+siaga|insurans\s+banjir|flood\s+insurance|'
     r'dry\s+flood\s+detention\s+pond|will\s+build\s+a?\s*(?:dry\s+)?(?:detention|retention)\s+pond|'
+    r'projek\s+(?:tebatan|mitigasi|pencegahan)\s+banjir|tebatan\s+banjir|'
+    r'flood\s+mitigation\s+(?:project|plan|effort|efforts|budget|works?)|langkah\s+mitigasi|'
     r'rancang.{0,30}strategi|strategi\s+tangani\s+banjir|pelan\s+jangka\s+panjang|'
     r'kerja\s+pembersihan\s+saliran|pembersihan\s+longkang|'
     r'pasca\s+banjir|post[- ]flood|berjaya\s+noktahkan|sudah\s+surut|telah\s+surut|beransur\s+pulih|'
@@ -120,7 +155,7 @@ LEGAL_SECTION = re.compile(r'^\s+(?:(?:of|under)\s+(?:the\s+)?)?(?:act|akta|enak
 
 
 def geocode_selangor_locality(name, town_hint=''):
-    """Geocode a specific Selangor taman/kampung/road via Nominatim when missing from static gazetteer."""
+    """Geocode a specific Selangor road/landmark/taman using local OSM index first, then Nominatim fallback."""
     clean_name = ' '.join(str(name or '').split()).strip('.,;:!?()[]')
     clean_town = ' '.join(str(town_hint or '').split()).strip('.,;:!?()[]')
     if not clean_name or len(clean_name) < 4:
@@ -129,6 +164,18 @@ def geocode_selangor_locality(name, town_hint=''):
     with _GEOCODE_LOCK:
         if cache_key in _GEOCODE_CACHE:
             return _GEOCODE_CACHE[cache_key]
+
+    # 1. Instant zero-network lookup against Selangor's 13,583 OSM roads & 1,381 landmarks.
+    try:
+        from local_geocoder import lookup_local_road
+        local_xy = lookup_local_road(clean_name, clean_town)
+        if local_xy:
+            with _GEOCODE_LOCK:
+                _GEOCODE_CACHE[cache_key] = local_xy
+            return local_xy
+    except Exception:
+        pass
+
     queries = []
     if clean_town and clean_town.lower() not in clean_name.lower():
         queries.append(f'{clean_name}, {clean_town}, Selangor, Malaysia')
@@ -646,6 +693,183 @@ def check_source(source, listings, seen, places):
     return len(urls), processed, errors
 
 
+def fetch_google_news_rss(url, timeout=14, default_publisher='Google News Malaysia'):
+    """Fetch and parse a Google News or Malaysian publisher RSS XML feed into normalized item dicts."""
+    req = Request(url, headers={
+        'User-Agent': 'SelangorFloodNews/2.0 (GeoLibre RSS reader)',
+        'Accept': 'application/rss+xml, application/xml, text/xml',
+    })
+    with urlopen(req, timeout=timeout, context=TLS) as resp:
+        raw = resp.read(2_000_000)
+    root = ET.fromstring(raw)
+    items = []
+    for node in root.findall('.//item'):
+        raw_title = compact(html.unescape(node.findtext('title') or ''))
+        link = (node.findtext('link') or '').strip()
+        pub_raw = (node.findtext('pubDate') or '').strip()
+        src_el = node.find('source')
+        publisher = compact(html.unescape(src_el.text or '')) if (src_el is not None and src_el.text) else ''
+        desc_raw = html.unescape(node.findtext('description') or '')
+        desc_clean = compact(re.sub(r'<[^>]+>', ' ', desc_raw))
+        if not raw_title or not link:
+            continue
+        headline = raw_title
+        if publisher and headline.endswith(' - ' + publisher):
+            headline = headline[:-len(' - ' + publisher)].strip()
+        elif ' - ' in headline and not publisher and default_publisher == 'Google News Malaysia':
+            head_part, pub_part = headline.rsplit(' - ', 1)
+            if 2 <= len(pub_part) <= 45:
+                headline, publisher = head_part.strip(), pub_part.strip()
+        try:
+            published = parsedate_to_datetime(pub_raw).astimezone(MYT) if pub_raw else now()
+        except (TypeError, ValueError):
+            published = now()
+        items.append({
+            'url': link,
+            'headline': headline,
+            'description': desc_clean or headline,
+            'publisher': publisher or default_publisher,
+            'published': published,
+        })
+    return items
+
+
+def classify_rss_item(item, places, *, lang='BM'):
+    """Classify one Google News RSS entry (EN/BM/ZH) with the same strict Selangor incident + AI check."""
+    headline = item['headline']
+    desc = item['description']
+    publisher = item['publisher']
+    published = item['published']
+    url = item['url']
+    if not recent(published.isoformat()):
+        return None
+    if ADVISORY.search(headline) or ZH_NEWS_ADVISORY.search(headline):
+        return None
+    text = f'{headline}. {desc}'
+    is_zh = lang == 'ZH' or bool(re.search(r'[\u4e00-\u9fff]', headline))
+    if is_zh:
+        if not ZH_NEWS_IMPACT.search(text) or ZH_NEWS_OUT_OF_STATE.search(headline):
+            return None
+    else:
+        if not (TOPIC.search(text) and (IMPACT.search(text) or HEADLINE_IMPACT.search(headline))):
+            return None
+        if OUT_OF_STATE.search(headline):
+            return None
+
+    # Resolve Selangor locations via gazetteer + Chinese place aliases.
+    matches = {}
+    review = set()
+    clause = SHELTER.split(headline, maxsplit=1)[0]
+    found, unresolved = places.resolve(clause)
+    if not found:
+        found, unresolved = places.resolve(text)
+    review.update(unresolved)
+    if is_zh:
+        for zh_name, canonical in ZH_NEWS_PLACE_MAP.items():
+            if zh_name in text:
+                zh_found, _ = places.resolve(canonical)
+                found.extend(zh_found)
+    precise = [p for p in found if not p.get('area') and p['precision'] == 'Named locality (approximate)']
+    selected = precise or (found if len(found) == 1 else [])
+    for p in selected:
+        matches[p['name']] = p
+    has_point_pin = any(not p.get('area') and p.get('coordinates') for p in matches.values())
+    has_selangor_context = bool(matches or re.search(r'\bselangor\b', text, re.I))
+    if not has_point_pin and has_selangor_context:
+        town_hint = next((p['name'] for p in matches.values() if p.get('area')), '')
+        for loc_name in extract_named_localities(text):
+            coords = geocode_selangor_locality(loc_name, town_hint)
+            if coords:
+                matches = {
+                    loc_name: {
+                        'name': loc_name,
+                        'coordinates': coords,
+                        'precision': 'Named locality (approximate)',
+                        'reference': 'Geocoded from RSS headline (OpenStreetMap)',
+                    }
+                }
+                break
+    if not matches:
+        return None
+
+    # Stage-2 semantic check (Gemini Flash Lite) to filter non-incidents and extract specific roads/tamans.
+    ai_verdict = verify_flood_news_article(headline, [desc])
+    if ai_verdict is not None and not ai_verdict['is_active_flood'] and ai_verdict['confidence'] >= 75:
+        return None
+    if ai_verdict and ai_verdict.get('specific_locations'):
+        town_hint = next((p['name'] for p in matches.values() if p.get('area')), '')
+        existing_norms = {normalize(name) for name in matches}
+        for loc_name in ai_verdict['specific_locations']:
+            loc_norm = normalize(loc_name)
+            if not loc_norm or any(loc_norm in ex or ex in loc_norm for ex in existing_norms):
+                continue
+            resolved_extra, _ = places.resolve(loc_name)
+            precise_extra = [p for p in resolved_extra if not p.get('area') and p.get('coordinates')]
+            if precise_extra:
+                for p in precise_extra:
+                    matches[p['name']] = p
+                    existing_norms.add(normalize(p['name']))
+                continue
+            coords = geocode_selangor_locality(loc_name, town_hint)
+            if coords:
+                matches[loc_name] = {
+                    'name': loc_name,
+                    'coordinates': coords,
+                    'precision': 'Named locality (approximate)',
+                    'reference': 'Geocoded from RSS location (OpenStreetMap)',
+                }
+                existing_norms.add(loc_norm)
+        if any(not p.get('area') and p.get('coordinates') for p in matches.values()):
+            matches = {name: p for name, p in matches.items() if not p.get('area') and p.get('coordinates')}
+
+    words = desc.split()
+    short_desc = ' '.join(words[:25]) + ('…' if len(words) > 25 else '')
+    return {
+        'url': url,
+        'source': f'{publisher} (RSS)',
+        'headline': headline,
+        'description': short_desc or headline,
+        'published': published.isoformat(),
+        'event_day': None,
+        'places': list(matches.values()),
+        'location_review': sorted(review),
+        'lead_digest': '',
+    }
+
+
+def check_google_news_rss(seen, places):
+    """Fetch EN/BM Google News RSS (50+ MY outlets) + Oriental Daily Central/Society ZH RSS."""
+    found = 0
+    processed = {}
+    errors = []
+    seen_titles = set()
+    gnews_calls = 0
+    for lang, default_pub, rss_url in GOOGLE_NEWS_RSS_FEEDS:
+        if 'news.google.com' in rss_url:
+            if gnews_calls > 0:
+                time.sleep(2.0)
+            gnews_calls += 1
+        try:
+            items = fetch_google_news_rss(rss_url, default_publisher=default_pub)
+        except (OSError, ET.ParseError, ValueError) as error:
+            errors.append(f'RSS ({lang} · {default_pub}): {error}')
+            continue
+        found += len(items)
+        cap = 100 if default_pub == 'Oriental Daily' else 30
+        for item in items[:cap]:
+            url = item['url']
+            t_norm = normalize(item['headline'])
+            if url in seen or (t_norm and t_norm in seen_titles):
+                continue
+            if t_norm:
+                seen_titles.add(t_norm)
+            try:
+                processed[url] = classify_rss_item(item, places, lang=lang)
+            except (OSError, ValueError) as error:
+                errors.append(f'RSS {lang}: {error}')
+    return found, processed, errors
+
+
 def map_features(reports, areas, as_of=None, *, include_historical=False, district=None):
     as_of = as_of or now()
     outline_cutoff = as_of - timedelta(hours=OUTLINE_HOURS)
@@ -755,9 +979,10 @@ class Collector:
         checked = started.isoformat()
         status = {}
         archived = {}
-        with ThreadPoolExecutor(max_workers=len(SOURCES)) as pool:
+        with ThreadPoolExecutor(max_workers=len(SOURCES) + 1) as pool:
             pending = {source: pool.submit(check_source, source, listings, set(seen), self.places)
                        for source, listings in SOURCES.items()}
+            pending['Google News RSS (MY EN/BM/ZH)'] = pool.submit(check_google_news_rss, set(seen), self.places)
             for source, future in pending.items():
                 found, processed, errors = future.result()
                 added = 0
@@ -767,6 +992,13 @@ class Collector:
                         continue
                     archived[url] = report
                     duplicate = next((prev for prev in reports.values() if reprint(report, prev)), None)
+                    if not duplicate:
+                        r_title = normalize(report.get('headline') or '')
+                        duplicate = next(
+                            (prev for prev in reports.values()
+                             if r_title and r_title == normalize(prev.get('headline') or '')),
+                            None,
+                        )
                     if duplicate and source != 'Bernama':
                         continue
                     if duplicate:

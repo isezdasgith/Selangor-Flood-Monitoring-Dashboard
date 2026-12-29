@@ -14,7 +14,17 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import Flood_News_Collector as news
-from monitoring_store import utc_now
+from monitoring_store import station_snapshot, utc_now
+
+try:
+    import local_geocoder
+except ImportError:
+    local_geocoder = None
+
+try:
+    import monitoring_queries
+except ImportError:
+    monitoring_queries = None
 
 
 ROOT = Path(__file__).resolve().parent
@@ -186,6 +196,57 @@ def place_pattern(aliases):
     return re.compile(r'\b(?:' + alternatives + r')\b') if alternatives else re.compile(r'(?!)')
 
 
+# Full Malaysian highway names (case-insensitive) vs acronym-only codes (case-sensitive UPPERCASE
+# so ordinary English words like "elite", "sprint", "duke", "dash", or "silk" never falsely match).
+SELANGOR_HIGHWAY_FULL_RE = re.compile(
+    r'\b(?:'
+    r'Lebuhraya\s+Persekutuan|Federal\s+Highway|'
+    r'Lebuhraya\s+Shah\s+Alam|'
+    r'Lebuhraya\s+Kajang\s*SILK|Kajang\s*SILK|SILK\s+Highway|'
+    r'Lebuhraya\s+Damansara[\s-]+Puchong|'
+    r'Lebuhraya\s+Lembah\s+Klang\s+Baru|'
+    r'Lebuhraya\s+Lembah\s+Klang\s+Selatan|'
+    r'Lebuhraya\s+Koridor\s+Guthrie|Guthrie\s+Corridor|'
+    r'Lebuhraya\s+Kuala\s+Lumpur[\s-]+Kuala\s+Selangor|'
+    r'Lebuhraya\s+Bertingkat\s+Sungai\s+Besi[\s-]+Ulu\s+Kelang|'
+    r'Lebuhraya\s+Bertingkat\s+Damansara[\s-]+Shah\s+Alam|'
+    r'Lebuhraya\s+Utara[\s-]+Selatan\s+Hubungan\s+Tengah|'
+    r'Lebuhraya\s+Pantai\s+Barat|'
+    r'Lebuhraya\s+Baru\s+Pantai|'
+    r'Lebuhraya\s+(?:SPRINT|MEX|ELITE|DASH|DUKE|SUKE|KESAS|NKVE|SKVE|LATAR|LDP|NPE|WCE)|'
+    r'(?:SPRINT|MEX|ELITE|DASH|DUKE|SUKE|KESAS|NKVE|SKVE|LATAR|LDP|NPE|WCE)\s+(?:Highway|Expressway|Expy)'
+    r')\b',
+    re.I,
+)
+SELANGOR_HIGHWAY_ACRONYM_RE = re.compile(
+    r'\b(?:KESAS|NKVE|SKVE|SUKE|LATAR|LDP|DASH|ELITE|SILK|GCE|MRR2|DUKE|MEX|WCE|NPE|SPRINT)\b'
+)
+STUCK_RIVER_CODES = frozenset({'BSBM0004'})
+STORM_RAIN_PEAK_MM_H = 11.0
+STORM_RAIN_WIDESPREAD_MM_H = 5.0
+STORM_RAIN_WIDESPREAD_COUNT = 2
+WEATHER_CACHE_SECONDS = 300
+
+
+def _extract_local_roads(clause):
+    """Extract Selangor highway acronyms or named road/locality phrases for local OSM lookup."""
+    candidates = []
+    seen = set()
+    for pat in (SELANGOR_HIGHWAY_FULL_RE, SELANGOR_HIGHWAY_ACRONYM_RE):
+        for m in pat.finditer(clause or ''):
+            phrase = ' '.join(m.group(0).split()).strip(' ,.;:-')
+            key = phrase.lower()
+            if phrase and key not in seen:
+                seen.add(key)
+                candidates.append(phrase)
+    for phrase in news.extract_named_localities(clause or ''):
+        key = phrase.lower()
+        if phrase and key not in seen:
+            seen.add(key)
+            candidates.append(phrase)
+    return candidates
+
+
 def read_config(path=QUERIES_PATH):
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     hours = config['budget_release_hours_myt']
@@ -193,6 +254,9 @@ def read_config(path=QUERIES_PATH):
         raise ValueError('Budget release hours must be distinct, sorted and start at 0.')
     if config['daily_post_limit'] < PAGE_SIZE:
         raise ValueError('Set a daily limit of at least 10 posts.')
+    calm_limit = int(config.get('calm_daily_limit', min(40, config['daily_post_limit'])))
+    if not PAGE_SIZE <= calm_limit <= config['daily_post_limit']:
+        raise ValueError('Set calm_daily_limit between 10 and daily_post_limit.')
     interval = int(config.get('interval_minutes', 60))
     if not 5 <= interval <= 1440:
         raise ValueError('Set an X polling interval between 5 and 1440 minutes.')
@@ -215,9 +279,13 @@ def read_config(path=QUERIES_PATH):
         queries.append(query)
         if language != 'zh':
             for term in terms:
-                norm = news.normalize(term.strip('"'))
+                raw_term = term.strip()
+                if raw_term.lower().startswith('from:') or raw_term.startswith('@') or raw_term.startswith('#'):
+                    continue
+                norm = news.normalize(raw_term.strip('"'))
                 if norm:
                     keyword_names.add(norm)
+    config['calm_daily_limit'] = calm_limit
     config['interval_minutes'] = interval
     config['queries'] = queries
     config['keyword_names'] = keyword_names
@@ -388,6 +456,26 @@ def classify_post(post, places, *, demo=False, ai_verifier=None):
             found, uncertain = resolve_places(clause, places)
             review.update(uncertain)
             precise = [place for place in found if not place.get('area') and place['precision'] == 'Named locality (approximate)']
+            # Also try instant local OSM lookup for named roads/highways (e.g. @plustrafik Federal Highway / KESAS reports).
+            if not precise and local_geocoder is not None:
+                locality_hint = found[0]['name'] if len(found) == 1 else ''
+                anchor_coords = found[0].get('coordinates') if len(found) == 1 else None
+                for road_phrase in _extract_local_roads(clause):
+                    coords = local_geocoder.lookup_local_road(
+                        road_phrase,
+                        locality=locality_hint,
+                        anchor_coords=anchor_coords,
+                    )
+                    if coords:
+                        label_name = road_phrase
+                        if locality_hint and locality_hint.lower() not in label_name.lower():
+                            label_name = f'{label_name}, {locality_hint}'
+                        precise.append({
+                            'name': label_name,
+                            'coordinates': coords,
+                            'precision': 'Named road / highway (OSM)',
+                        })
+                        break
             selected = precise or (found if len(found) == 1 else [])
             for place in selected:
                 matches[place['name']] = place
@@ -601,12 +689,16 @@ class XCollector:
         self.retry_at = None
         self.disabled = False
         self.last_check = None
+        self._weather_cache = None  # (checked_at_myt, is_storm, reason)
         self.demo_reports = build_demo_reports(self.places, self.clock) if self.demo else []
         self.state = self._load_state()
         if self.demo:
             self.status = 'Demo mode · simulated EN/BM/ZH social reports (0 X API calls).'
         elif self.token:
-            self.status = f'Live auto mode · checking every {self.config["interval_minutes"]} min (cap {self.config["daily_post_limit"]}/day).'
+            self.status = (
+                f'Live adaptive mode · checking every {self.config["interval_minutes"]} min '
+                f'(calm {self.config["calm_daily_limit"]}/day, storm surge {self.config["daily_post_limit"]}/day).'
+            )
         else:
             self.status = 'Standby · set X_BEARER_TOKEN for live hourly collection or start with --x-demo.'
 
@@ -643,10 +735,70 @@ class XCollector:
             return
         self.store.save_x_state(self.state, utc_now())
 
-    def allowance(self, stamp):
+    def _is_active_weather(self, stamp=None, *, force=False):
+        """Check live PostGIS JPS rain/river telemetry to decide Calm vs Storm Surge X budget."""
+        stamp = stamp or self.clock()
+        if self.demo or self.store is None or monitoring_queries is None:
+            return False, 'No live JPS store'
+        if not force and self._weather_cache is not None:
+            cached_at, cached_storm, cached_reason = self._weather_cache
+            if abs((stamp - cached_at).total_seconds()) < WEATHER_CACHE_SECONDS:
+                return cached_storm, cached_reason
+        try:
+            feeds = self.store.feeds()
+            now_utc = stamp.astimezone(UTC)
+            peak_rain = 0.0
+            peak_rain_name = ''
+            widespread_rain = 0
+            for row in station_snapshot(feeds, 'rain'):
+                rec = monitoring_queries.snapshot_record(row, 'rain', now_utc)
+                if rec['freshness'] != 'current':
+                    continue
+                hourly = rec.get('rain_last_hour_mm')
+                if hourly is None:
+                    continue
+                if hourly > peak_rain:
+                    peak_rain = hourly
+                    peak_rain_name = str(rec.get('station_name') or rec.get('station_code') or '')
+                if hourly >= STORM_RAIN_WIDESPREAD_MM_H:
+                    widespread_rain += 1
+
+            alert_rivers = []
+            for row in station_snapshot(feeds, 'water'):
+                rec = monitoring_queries.snapshot_record(row, 'water', now_utc)
+                if rec['freshness'] != 'current':
+                    continue
+                code = str(rec.get('station_code') or '').upper()
+                if code in STUCK_RIVER_CODES:
+                    continue
+                cat = rec.get('category')
+                if cat in ('alert', 'warning', 'danger'):
+                    alert_rivers.append((cat, str(rec.get('station_name') or code)))
+
+            if peak_rain >= STORM_RAIN_PEAK_MM_H:
+                result = (True, f'Storm surge: {peak_rain:.1f} mm/h at {peak_rain_name or "JPS rain gauge"}')
+            elif widespread_rain >= STORM_RAIN_WIDESPREAD_COUNT:
+                result = (True, f'Storm surge: {widespread_rain} rain gauges >= {STORM_RAIN_WIDESPREAD_MM_H:.0f} mm/h (peak {peak_rain:.1f} mm/h)')
+            elif alert_rivers:
+                sev_order = {'danger': 3, 'warning': 2, 'alert': 1}
+                alert_rivers.sort(key=lambda item: sev_order.get(item[0], 0), reverse=True)
+                top_cat, top_name = alert_rivers[0]
+                result = (True, f'Storm surge: {len(alert_rivers)} river(s) at {top_cat.upper()}+ ({top_name})')
+            else:
+                result = (False, f'Calm weather (peak rain {peak_rain:.1f} mm/h, 0 active river alerts)')
+        except Exception:
+            result = (False, 'JPS weather check unavailable; defaulting to calm budget')
+        self._weather_cache = (stamp, result[0], result[1])
+        return result
+
+    def allowance(self, stamp, *, active_weather=None):
+        is_storm = self._is_active_weather(stamp)[0] if active_weather is None else bool(active_weather)
+        if is_storm:
+            # Unlock the full daily cap immediately during active rain/flood events so storms are never throttled.
+            return self.config['daily_post_limit']
         hours = self.config['budget_release_hours_myt']
         periods = sum(stamp.hour >= hour for hour in hours)
-        return self.config['daily_post_limit'] * periods // len(hours)
+        return self.config['calm_daily_limit'] * periods // len(hours)
 
     def note(self, text):
         with self.lock:
@@ -673,15 +825,19 @@ class XCollector:
     def snapshot(self):
         stamp = self.clock()
         pins, outlines = self.map_layers()
+        is_storm, weather_reason = self._is_active_weather(stamp)
         with self.lock:
             used = self.state['used'] if self.state['day'] == stamp.date().isoformat() else 0
             return {
                 'mode': self.mode,
                 'status': self.status,
+                'weather_mode': 'storm_surge' if is_storm else 'calm',
+                'weather_reason': weather_reason,
                 'interval_minutes': self.config['interval_minutes'],
                 'daily_limit': self.config['daily_post_limit'],
+                'calm_daily_limit': self.config['calm_daily_limit'],
                 'posts_counted_today': used,
-                'released_today': self.allowance(stamp),
+                'released_today': self.allowance(stamp, active_weather=is_storm),
                 'day_myt': stamp.date().isoformat(),
                 'last_check': self.last_check,
                 'query_groups': len(self.config['queries']),
@@ -695,6 +851,9 @@ class XCollector:
         stamp = self.clock()
         if self.retry_at and stamp < self.retry_at:
             return
+        is_storm, weather_reason = self._is_active_weather(stamp, force=True)
+        mode_tag = 'STORM SURGE' if is_storm else 'calm'
+        active_cap = self.config['daily_post_limit'] if is_storm else self.config['calm_daily_limit']
         with self.lock:
             if self.state['day'] != stamp.date().isoformat():
                 self.state['day'], self.state['used'] = stamp.date().isoformat(), 0
@@ -704,10 +863,13 @@ class XCollector:
         saved_count = 0
         for offset in range(len(self.config['queries'])):
             index = (first + offset) % len(self.config['queries'])
-            outcome, count = self._check_query(index)
+            outcome, count = self._check_query(index, active_weather=is_storm)
             saved_count += count
             if outcome == 'budget':
-                self.note('Daily X allowance slot reached; waiting for next release window.')
+                self.note(
+                    f'Daily X allowance slot reached ({mode_tag} cap {active_cap}/day · {weather_reason}); '
+                    'waiting for next release window or storm trigger.'
+                )
                 return
             if outcome == 'error':
                 return
@@ -717,9 +879,12 @@ class XCollector:
             self.state['last_check'] = self.last_check
             self._save_state()
             used = self.state['used']
-        self.note(f'Check complete · {saved_count} posts archived · {used}/{self.config["daily_post_limit"]} counted today.')
+        self.note(
+            f'Check complete ({mode_tag}) · {saved_count} posts archived · '
+            f'{used}/{active_cap} counted today ({weather_reason}).'
+        )
 
-    def _check_query(self, index):
+    def _check_query(self, index, *, active_weather=None):
         query = self.config['queries'][index]
         key = hashlib.sha256(query.encode()).hexdigest()
         stamp = self.clock()
@@ -737,7 +902,7 @@ class XCollector:
                 return 'skip', 0
             if self.state['day'] != stamp.date().isoformat():
                 self.state['day'], self.state['used'] = stamp.date().isoformat(), 0
-            if self.state['used'] + PAGE_SIZE > self.allowance(stamp):
+            if self.state['used'] + PAGE_SIZE > self.allowance(stamp, active_weather=active_weather):
                 return 'budget', 0
             # Reserve the full page budget in PostGIS before calling X.
             self.state['used'] += PAGE_SIZE

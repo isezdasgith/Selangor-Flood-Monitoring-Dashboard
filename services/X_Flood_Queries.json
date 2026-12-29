@@ -1,6 +1,7 @@
 {
   "interval_minutes": 60,
   "daily_post_limit": 100,
+  "calm_daily_limit": 40,
   "budget_release_hours_myt": [
     0,
     6,
@@ -33,6 +34,24 @@
     "大水"
   ],
   "location_groups": [
+    {
+      "name": "Official MY traffic, rescue & Selangor councils (EN/BM)",
+      "language": "en_ms",
+      "terms": [
+        "from:plustrafik",
+        "from:llmtrafik",
+        "from:BombaSelangor",
+        "from:nadmamalaysia",
+        "from:JPSSelangor",
+        "from:jkrselangor",
+        "from:mbsa_official",
+        "from:mbpj",
+        "from:mbsj_official",
+        "from:mpkj_official",
+        "from:MPSelayang",
+        "from:mbdk_official"
+      ]
+    },
     {
       "name": "Statewide + northwest (EN/BM)",
       "language": "en_ms",

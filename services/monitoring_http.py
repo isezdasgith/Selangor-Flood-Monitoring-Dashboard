@@ -906,8 +906,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if severity is not None and severity.lower() not in {'minor', 'moderate', 'severe', 'unverified'}:
                 raise ValueError('Choose severity Minor, Moderate, Severe, or Unverified.')
             source_kind = args.get('source_kind', [''])[0].strip().lower() or None
-            if source_kind is not None and source_kind not in {'community', 'x_social'}:
-                raise ValueError('Choose source_kind community or x_social.')
+            if source_kind is not None and source_kind not in {'community', 'x_social', 'news'}:
+                raise ValueError('Choose source_kind community, news, or x_social.')
             district_token = district.replace(' ', '_') if district else 'ALL'
             self.json({
                 'rows': store.pothole_query(start, end, limit, district=district, place=place,

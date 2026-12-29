@@ -606,7 +606,13 @@ def map_features(reports, *, public_origin='', as_of=None, include_historical=Fa
             full_url = raw_url
         age_hours = max(0.0, (as_of - published).total_seconds() / 3600)
         age_label = 'Past 24 hours' if age_hours < 24 else f'{int(age_hours // 24)}d ago'
-        source_label = 'Community photo report' if item.get('source_kind') == 'community' else 'X (Social Media) · unverified'
+        sk = item.get('source_kind')
+        if sk == 'community':
+            source_label = 'Community photo report'
+        elif sk == 'news':
+            source_label = item.get('verification_status') or 'Online news (RSS)'
+        else:
+            source_label = 'X (Social Media) · unverified'
         props = {
             'Location': item.get('road_name') or item.get('district') or 'Selangor road',
             'District': item_dist,
@@ -756,6 +762,17 @@ class PotholeCollector:
                 return self.geocode_cache[query_key]
         if self.demo:
             return None
+
+        # 1. Instant zero-network lookup against Selangor's 13,583 OSM roads & 1,381 landmarks.
+        try:
+            from local_geocoder import lookup_local_road
+            local_xy = lookup_local_road(road_clean, loc_clean, anchor_coords=anchor_coords)
+            if local_xy:
+                with self.lock:
+                    self.geocode_cache[query_key] = local_xy
+                return local_xy
+        except Exception:
+            pass
 
         queries = []
         if loc_clean:
@@ -1015,8 +1032,75 @@ class PotholeCollector:
             'demo': False,
         }
 
+    def check_news_rss(self):
+        """Scrape free Google News RSS (BM/EN) + Oriental Daily Central/Society ZH RSS for Selangor potholes."""
+        if self.demo or self.store is None:
+            return 0
+        feeds = (
+            ('BM/EN', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
+                'q': '("jalan berlubang" OR "lubang jalan" OR pothole OR potholes) Selangor when:14d',
+                'hl': 'ms', 'gl': 'MY', 'ceid': 'MY:ms',
+            })),
+            ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/central'),
+            ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/society'),
+        )
+        seen_ids = set(self.state.get('seen_news_ids') or [])
+        items_to_save = []
+        cutoff = self.clock() - timedelta(days=POTHOLE_DAYS)
+        gnews_calls = 0
+        for lang, default_pub, rss_url in feeds:
+            if 'news.google.com' in rss_url:
+                if gnews_calls > 0:
+                    time.sleep(2.0)
+                gnews_calls += 1
+            try:
+                entries = x_flood.news.fetch_google_news_rss(rss_url, default_publisher=default_pub)
+            except Exception:
+                continue
+            cap = 100 if default_pub == 'Oriental Daily' else 20
+            for entry in entries[:cap]:
+                rid = 'news-' + hashlib.sha256(entry['url'].encode()).hexdigest()[:16]
+                if rid in seen_ids or entry['published'] < cutoff:
+                    continue
+                # Fast pre-filter before recording/classifying general Oriental Daily feeds.
+                blob = f"{entry['headline']}. {entry['description']}"
+                if not (POTHOLE_IMPACT.search(blob) or ZH_POTHOLE_IMPACT.search(blob)):
+                    continue
+                seen_ids.add(rid)
+                fake_post = {
+                    'id': rid,
+                    'created_at': entry['published'].astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'text': blob,
+                }
+                try:
+                    classified = self.classify_x_post(fake_post)
+                except Exception:
+                    classified = None
+                if classified:
+                    classified['report_id'] = rid
+                    classified['source_kind'] = 'news'
+                    classified['url'] = entry['url']
+                    classified['headline'] = entry['headline'][:120]
+                    classified['verification_status'] = f"Online news ({entry['publisher']})"
+                    items_to_save.append(classified)
+        if items_to_save:
+            self.store.save_pothole_reports(items_to_save, utc_now())
+        with self.lock:
+            self.state['seen_news_ids'] = list(seen_ids)[-300:]
+            self._save_state()
+        return len(items_to_save)
+
     def check_once(self):
-        if self.demo or not self.token or self.disabled:
+        if self.demo:
+            return
+        news_saved = 0
+        try:
+            news_saved = self.check_news_rss()
+        except Exception:
+            news_saved = 0
+        if not self.token or self.disabled:
+            if news_saved:
+                self.note(f'News RSS check complete · {news_saved} mapped pothole news saved.')
             return
         stamp = self.clock()
         if self.retry_at and stamp < self.retry_at:
@@ -1033,6 +1117,8 @@ class PotholeCollector:
             outcome, count = self._check_query(index)
             saved_count += count
             if outcome in ('budget', 'error'):
+                if news_saved:
+                    self.note(f'News RSS saved {news_saved} potholes; X paused on {outcome}.')
                 return
 
         with self.lock:
@@ -1040,7 +1126,7 @@ class PotholeCollector:
             self.state['last_check'] = self.last_check
             self._save_state()
             used = self.state['used']
-        self.note(f'X check complete · {saved_count} mapped potholes saved · {used}/{self.config["daily_post_limit"]} counted today.')
+        self.note(f'Check complete · {saved_count} X + {news_saved} news potholes saved · {used}/{self.config["daily_post_limit"]} X counted today.')
 
     def _check_query(self, index):
         query = self.config['queries'][index]
@@ -1123,16 +1209,16 @@ class PotholeCollector:
         return 'ok', len(items)
 
     def run(self, stopped):
-        if self.demo or not self.token:
+        if self.demo:
             return
         interval = self.config['interval_minutes'] * 60
-        if self.last_check:
+        if self.last_check and self.token:
             try:
                 elapsed = (utc_now() - x_flood.parse_time(self.last_check).astimezone(UTC)).total_seconds()
                 remaining = interval - elapsed
                 if remaining > 0:
                     mins = max(1, int((remaining + 59) // 60))
-                    self.note(f'Recent X pothole check completed; next check in ~{mins} min.')
+                    self.note(f'Recent pothole check completed; next check in ~{mins} min.')
                     if stopped.wait(remaining):
                         return
             except ValueError:
