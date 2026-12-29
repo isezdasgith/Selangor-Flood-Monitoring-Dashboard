@@ -1101,9 +1101,29 @@
     const agreePct = scenario === 'p90' ? t.agree_heavy_pct : t.agree_mod_pct;
     const members = data.ensemble_members || (isCombined ? 115 : (is1h ? 64 : 51));
     const agreeCount = Math.round((agreePct / 100) * members);
+    // Format explicit accumulation window (e.g. "16:00–17:00 MYT (1h)" vs "11:00–17:00 MYT (6h total)")
+    // so 1-hour WeatherNext 3 slices are never confused with 6-hour totals in Combined / ECMWF AIFS.
+    const formatWindowMyt = (validMyt, spanH) => {
+      const m = /^(.+,\s*)(\d{2}):(\d{2})(\s*MYT)$/.exec(String(validMyt || ''));
+      if (!m) return String(validMyt || '');
+      const endH = Number(m[2]);
+      const startH = (endH - spanH + 24) % 24;
+      const sh = String(startH).padStart(2, '0');
+      return `${m[1]}${sh}:${m[3]}–${m[2]}:${m[3]}${m[4]} (${spanH === 1 ? '1h' : '6h total'})`;
+    };
+    const windowLbl = formatWindowMyt(t.valid_myt, is1h ? 1 : 6);
+    let memberSplitNote = '';
+    if (isCombined && t.model_compare) {
+      const mc0 = t.model_compare;
+      const wn = scenario === 'p90' ? mc0.wn3_agree_heavy_n : mc0.wn3_agree_mod_n;
+      const an = scenario === 'p90' ? mc0.aifs_agree_heavy_n : mc0.aifs_agree_mod_n;
+      if (Number.isFinite(wn) && Number.isFinite(an)) {
+        memberSplitNote = ` [WN3 ${wn}/64 + AIFS ${an}/51 over 6h]`;
+      }
+    }
     const agree = scenario === 'p90'
-      ? `Mod/Heavy chance: ${agreePct}% (~${agreeCount}/${members} members)`
-      : `Rain chance: ${agreePct}% (~${agreeCount}/${members} AI members)`;
+      ? `Mod/Heavy chance: ${agreePct}% (~${agreeCount}/${members} members${memberSplitNote})`
+      : `Rain chance: ${agreePct}% (~${agreeCount}/${members} AI members${memberSplitNote})`;
 
     let modelCompareHtml = '';
     if (isCombined && t.model_compare) {
@@ -1140,14 +1160,14 @@
       readoutEl.innerHTML =
         `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">Dry / Trace</strong><br>` +
         `Model ${gridLbl} avg: <strong>${val.toFixed(1)} ${unitLbl}</strong> · Little to no rain expected<br>` +
-        `<span style="color:#94a3b8;font-size:10px;">${agree} · Valid: ${t.valid_myt} (${scenario === 'p90' ? 'p90' : 'p50'})</span>` +
+        `<span style="color:#94a3b8;font-size:10px;">${agree}<br>Window: ${windowLbl} (${scenario === 'p90' ? 'p90' : 'p50'})</span>` +
         modelCompareHtml;
     } else {
       readoutEl.innerHTML =
         `<span style="color:#94a3b8;font-size:10px;">Peak district:</span> <strong>${pk.district}</strong> · <strong class="${catClass}">${jpsLabel}</strong><br>` +
         `Est. local gauge burst: <strong class="${catClass}">~${rng[0]}–${rng[1]} mm/hr</strong><br>` +
         `<span style="color:#94a3b8;font-size:10px;">Model ${gridLbl} avg: ${val.toFixed(1)} ${unitLbl} · ${agree}</span><br>` +
-        `<span style="color:#94a3b8;font-size:10px;">Valid: ${t.valid_myt} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</span>` +
+        `<span style="color:#94a3b8;font-size:10px;">Window: ${windowLbl} · ${scenario === 'p90' ? 'Worst-Case p90' : 'Likely p50'}</span>` +
         modelCompareHtml;
     }
 

@@ -1302,10 +1302,12 @@ def fetch_weathernext3_snapshot():
         s_p75 = np.sum(p75_all[lo_i:raw_i + 1], axis=0) * scale
         s_p90 = np.sum(p90_all[lo_i:raw_i + 1], axis=0) * scale
 
-        # Variance-propagated 6h quantiles around exact 6h mean (prevents zero-median bias & 6x p90 inflation).
+        # Right-skewed variance-propagated 6h quantiles around exact 6h mean (Monte Carlo verified at rho=0.55):
+        # Upper tail contracts toward exact 6h mean by ~0.65; lower tail (q10/q25) stays anchored near s_p10/s_p25
+        # instead of pulling up to 0.35*s_mean on spotty convective days.
         q50_6h = np.minimum(s_mean, np.maximum(s_p50, 0.72 * s_mean))
-        q10_6h = np.maximum(0.0, np.minimum(q50_6h, s_mean - 0.65 * np.maximum(0.0, s_mean - s_p10)))
-        q25_6h = np.maximum(q10_6h, np.minimum(q50_6h, s_mean - 0.65 * np.maximum(0.0, s_mean - s_p25)))
+        q10_6h = np.maximum(0.0, np.minimum(q50_6h, s_p10 + 0.15 * np.maximum(0.0, q50_6h - s_p10)))
+        q25_6h = np.maximum(q10_6h, np.minimum(q50_6h, s_p25 + 0.30 * np.maximum(0.0, q50_6h - s_p25)))
         q75_6h = np.maximum(q50_6h, s_mean + 0.65 * np.maximum(0.0, s_p75 - s_mean))
         q90_6h = np.maximum(q75_6h, s_mean + 0.65 * np.maximum(0.0, s_p90 - s_mean))
 
@@ -1622,6 +1624,10 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
         sm_a50 = _upsample_bilinear(a_p50, factor=factor)
         sm_w90 = _upsample_bilinear(w_p90, factor=factor)
         sm_a90 = _upsample_bilinear(a_p90, factor=factor)
+        sm_w_ag_m = _upsample_bilinear(w_ag_m, factor=factor)
+        sm_a_ag_m = _upsample_bilinear(a_ag_m, factor=factor)
+        sm_w_ag_h = _upsample_bilinear(w_ag_h, factor=factor)
+        sm_a_ag_h = _upsample_bilinear(a_ag_h, factor=factor)
         sp50 = _spatial_agreement_metrics(sm_w50, sm_a50, district_masks, sel_exact_mask, smooth_lats, smooth_lons, wet_thresh=2.5)
         sp90 = _spatial_agreement_metrics(sm_w90, sm_a90, district_masks, sel_exact_mask, smooth_lats, smooth_lons, wet_thresh=5.0)
         wn3_sel_p50, aifs_sel_p50 = sp50['wn3_mm'], sp50['aifs_mm']
@@ -1712,6 +1718,12 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
         sel_p90 = peak_p90_d['p90_mm_6h']
         sel_mean = max(d['mean_mm_6h'] for d in district_stats)
 
+        # Sample each model's exact 6h member agreement at the Combined peak location so member counts add up transparently.
+        wn3_ag_m_pk = _bilinear_sample(sm_w_ag_m, smooth_lats, smooth_lons, peak_p50_d['lat'], peak_p50_d['lon'])
+        aifs_ag_m_pk = _bilinear_sample(sm_a_ag_m, smooth_lats, smooth_lons, peak_p50_d['lat'], peak_p50_d['lon'])
+        wn3_ag_h_pk = _bilinear_sample(sm_w_ag_h, smooth_lats, smooth_lons, peak_p90_d['lat'], peak_p90_d['lon'])
+        aifs_ag_h_pk = _bilinear_sample(sm_a_ag_h, smooth_lats, smooth_lons, peak_p90_d['lat'], peak_p90_d['lon'])
+
         timeline.append({
             'index': step_idx,
             'rel_hours': rel_h,
@@ -1741,6 +1753,10 @@ def build_combined_snapshot(wn3_snap, aifs_snap):
                 'aifs_p50_district': sp50['aifs_district'],
                 'wn3_p90_district': sp90['wn3_district'],
                 'aifs_p90_district': sp90['aifs_district'],
+                'wn3_agree_mod_n': int(round(wn3_ag_m_pk * wn3_m)),
+                'aifs_agree_mod_n': int(round(aifs_ag_m_pk * aifs_m)),
+                'wn3_agree_heavy_n': int(round(wn3_ag_h_pk * wn3_m)),
+                'aifs_agree_heavy_n': int(round(aifs_ag_h_pk * aifs_m)),
                 'p50_peak_dist_km': sp50['peak_dist_km'],
                 'p90_peak_dist_km': sp90['peak_dist_km'],
                 'p50_overlap_pct': sp50['overlap_pct'],
