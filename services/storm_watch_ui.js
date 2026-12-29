@@ -400,6 +400,19 @@
       border-color: #818cf8;
       color: #ffffff;
     }
+    #selangor-storm-watch-bar button.sw-step {
+      width: 24px;
+      padding: 2px 0 3px;
+      text-align: center;
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1;
+    }
+    #selangor-storm-watch-bar button:disabled {
+      opacity: 0.38;
+      cursor: default;
+      pointer-events: none;
+    }
     #selangor-storm-watch-bar button[aria-pressed="true"] {
       background: #4f46e5;
       border-color: #a5b4fc;
@@ -498,7 +511,9 @@
   bar.innerHTML = `
     <button type="button" class="sw-play" data-sw-play aria-pressed="false" title="Animate 48h incoming rain">▶</button>
     <div data-sw-jumps style="display:flex;gap:4px;"></div>
+    <button type="button" class="sw-step" data-sw-prev title="Previous time step" aria-label="Previous time step">−</button>
     <input type="range" min="0" max="15" step="1" value="0" data-sw-slider aria-label="Storm Watch forecast step">
+    <button type="button" class="sw-step" data-sw-next title="Next time step" aria-label="Next time step">+</button>
     <span class="sw-bar-time" data-sw-time>—</span>
   `;
 
@@ -526,7 +541,9 @@
 
   const playBtn = bar.querySelector('[data-sw-play]');
   const jumpsHost = bar.querySelector('[data-sw-jumps]');
+  const prevStepBtn = bar.querySelector('[data-sw-prev]');
   const stepSlider = bar.querySelector('[data-sw-slider]');
+  const nextStepBtn = bar.querySelector('[data-sw-next]');
   const timeEl = bar.querySelector('[data-sw-time]');
 
   let enabled = false;
@@ -1083,6 +1100,8 @@
     stepIdx = Math.max(0, Math.min(timeline.length - 1, stepIdx));
     stepSlider.max = String(Math.max(0, timeline.length - 1));
     stepSlider.value = String(stepIdx);
+    if (prevStepBtn) prevStepBtn.disabled = stepIdx <= 0;
+    if (nextStepBtn) nextStepBtn.disabled = stepIdx >= timeline.length - 1;
 
     const t = timeline[stepIdx];
     const pk = scenario === 'p90' ? t.peak_p90 : t.peak_p50;
@@ -1345,6 +1364,14 @@
   stepSlider.addEventListener('input', () => {
     stopPlayback();
     setStep(Number(stepSlider.value));
+  });
+  prevStepBtn?.addEventListener('click', () => {
+    stopPlayback();
+    setStep(stepIdx - 1);
+  });
+  nextStepBtn?.addEventListener('click', () => {
+    stopPlayback();
+    setStep(stepIdx + 1);
   });
 
   playBtn.addEventListener('click', () => {
