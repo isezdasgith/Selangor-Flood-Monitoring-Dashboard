@@ -362972,7 +362972,7 @@
       "id": "selangor-flood-news",
       "name": "Flood news · location pins",
       "type": "geojson",
-      "visible": true,
+      "visible": false,
       "opacity": 1,
       "source": {
         "type": "geojson",
@@ -363112,7 +363112,7 @@
       "id": "selangor-flood-news-areas",
       "name": "Flood news · general area outlines",
       "type": "geojson",
-      "visible": true,
+      "visible": false,
       "opacity": 1,
       "source": {
         "type": "geojson",
@@ -363255,7 +363255,7 @@
       "id": "selangor-x-flood",
       "name": "Social Media News (X) · location pins",
       "type": "geojson",
-      "visible": true,
+      "visible": false,
       "opacity": 1,
       "source": {
         "type": "geojson",
@@ -363402,7 +363402,7 @@
       "id": "selangor-x-flood-areas",
       "name": "Social Media News (X) · area outlines",
       "type": "geojson",
-      "visible": true,
+      "visible": false,
       "opacity": 1,
       "source": {
         "type": "geojson",
@@ -363552,7 +363552,7 @@
       "id": "selangor-potholes",
       "name": "Potholes · road hazards",
       "type": "geojson",
-      "visible": true,
+      "visible": false,
       "opacity": 1,
       "source": {
         "type": "geojson",
