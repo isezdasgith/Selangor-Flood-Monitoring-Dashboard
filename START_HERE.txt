@@ -1,50 +1,75 @@
-Selangor Monitoring with PostgreSQL and PostGIS
+Selangor Flood Monitoring Dashboard (GeoLibre + PostGIS + Ask Hermes)
 
 Start the combined dashboard locally
 
-1. Open this folder in File Explorer and open PowerShell in it. Close any
-   older combined dashboard launcher. Stop the separate river pilot before
-   starting the combined service so the one-time import includes its history.
-2. Start the service with .\Start_Selangor_Monitoring.cmd and enter the local
-   postgres password when asked. The default database name is exactly
-   Selangor Geolibre Dashboard. For another database, set JPS_PILOT_DATABASE_URL
-   to its PostgreSQL connection string before starting.
-   Your pilot already installed psycopg. On a fresh Python installation, first
-   install requirements.txt with that Python's `-m pip install -r requirements.txt`.
-3. In GeoLibre, install the included Selangor_Monitoring_Plugin.zip from
-   Settings > Manage Plugins > Install from file. It is version 1.9.0. Reload
-   GeoLibre or toggle the plugin if the old version is still active.
-4. Open SelangorMonitoring.geolibre. In GeoLibre Web, allow local network access
-   if the browser asks. Leave the launcher running. The existing JPS panel loads
-   saved readings from the API at http://127.0.0.1:8781/.
-5. Open http://127.0.0.1:8781/status.json to check the last saved batch for each
-   JPS feed and the last news check. The JPS panel's measurement times still
-   come from JPS. Its fetched time reflects when we saved that feed.
+1. Open this folder in PowerShell. Close any older dashboard launcher first.
+2. On a fresh Python installation (Python 3.10+), install dependencies once:
 
-What gets saved
+       py -m pip install -r requirements.txt
 
-* The collector checks JPS about every five minutes. The database saves water
-  and rain observations, telemetry alerts, siren notifications, siren station
-  records, and the Kuala Lumpur and Putrajaya records used by the combined map.
-  Repeated polls of the same station and measurement time keep one history row.
-  Event records also use their contents to distinguish separate notifications.
-* The news collector keeps its existing source discovery and place matching.
-  It imports the existing Flood_News_Cache.json on first launch and archives
-  newly collected reports, including eligible reprints, by article URL. The map
-  keeps its original display windows of seven days for pins and 72 hours for
-  area outlines. Reports remain in the database when they age off the map.
-* The combined service uses the selangor_monitoring schema in the same database.
-  It imports existing river-pilot readings once if public.jps_river_readings is
-  present. Imported readings retain their JPS measurement times. The earlier
-  pilot did not record first collection time, so that field is blank for them.
-  Earlier measurements unavailable from the pilot or source do not appear.
-* Forecasts, TomTom traffic, and the JPS camera controls still work through
-  their existing providers in the full local GeoLibre project.
+3. Optional (for Google WeatherNext 3 + Combined 115-member 48h Storm Watch):
+   Run the one-time browser login with a WeatherNext-approved Google account:
+
+       py .\services\weathernext_login.py
+
+   (If skipped, Storm Watch automatically falls back to free ECMWF AIFS ENS.)
+4. Start the service with:
+
+       .\Start_Selangor_Monitoring.cmd
+
+   Enter the local PostgreSQL password when prompted. The default database name
+   is "Selangor Geolibre Dashboard". To use another database, set
+   JPS_PILOT_DATABASE_URL before starting. Optional environment variables:
+   GEMINI_API_KEY (free AI triage & pothole photo verification) and
+   X_BEARER_TOKEN (or pass --x-demo to run without X API calls).
+5. Open http://127.0.0.1:8782/full/ for the full interactive GeoLibre dashboard
+   (or http://127.0.0.1:8782/ for the lightweight read-only viewer).
+   Open http://127.0.0.1:8781/status.json to inspect JPS feed times, Flood News,
+   X Storm Surge / Calm budget mode, and Pothole collector status.
+   For GeoLibre Desktop, install Selangor_Monitoring_Plugin.zip via
+   Settings > Manage Plugins > Install from file, then open
+   SelangorMonitoring.geolibre.
+
+What gets saved and served
+
+* Live JPS Telemetry (every ~5 min): Archives deduplicated river water levels,
+  rainfall gauges, telemetry alerts, siren notifications, and siren stations
+  across Selangor, Kuala Lumpur, and Putrajaya in selangor_monitoring.jps_records.
+* Flood News, X Social & Potholes (Selangor, Kuala Lumpur & Putrajaya):
+  - Online Flood News polls 5 direct Malaysian sites + Google News RSS (BM/EN)
+    + Oriental Daily Central & Society RSS (ZH) every 15 minutes (7-day live
+    pins, 72-hour area outlines; older items stay archived in PostGIS).
+  - X Flood Collector runs hourly across 10 EN/BM/ZH query groups (including
+    official MY traffic, rescue & Selangor/KL/Putrajaya council accounts) with a
+    storm-triggered adaptive budget (40/day calm -> 100/day during active JPS
+    rain >= 11 mm/h, >= 2 gauges >= 5 mm/h, or non-stuck river Alert+).
+  - Pothole Collector combines X reports, free BM/EN/ZH news RSS (runs on
+    startup and on Refresh news), and Gemini Vision community photo uploads
+    (14-day live pins; older items stay archived in PostGIS).
+  - Local OSM Road Geocoder (services/local_geocoder.py) resolves Selangor, KL,
+    and Putrajaya roads/landmarks instantly from selangor_infra.json before
+    falling back to Nominatim.
+  - Free Automatic Chinese-to-English Translation (services/zh_translator.py)
+    translates Chinese news/X/pothole popups into English while preserving the
+    original Chinese headline (Gemini Stage-2 piggyback + free MyMemory fallback).
+  - All report toggles, "Include archived history (>7d / >14d)", and Report
+    Pothole live inside the Reports & News bottom-dock card.
+* Forecasting, Terrain & Replay Layers (10-button bottom dock):
+  - Flood Forecast (1-6h): Tide-aware split Tidal/Inland ML v2 nowcast with
+    Port Klang tide integration, 6-basin river wave routing, Storm Watch rain
+    coupling, 7-day stuck-sensor QC, and live Accuracy & Tide scorecard.
+  - Storm Watch (AI): 48h Combined 115-member ensemble (Google WeatherNext 3 +
+    ECMWF AIFS ENS) with BMA mixture quantiles, location-aware Model Agreement,
+    individual model views, METMalaysia warnings, and +/- timeline step controls.
+  - Storm Replay: Past-Storm "Time Machine" replaying recorded PostGIS storms
+    (newest-first), 24h, 72h, and 7d windows with Rain, River, and News/X layers.
+  - Live Rain Runoff, Simulate Rain, Road Exposure (OSM highways, hospitals,
+    Bomba, PPS), 3D Elevation DEM (30m Copernicus GLO-30), and Flood Hotspots
+    (HAND + TWI + PostGIS flood history with Combined / Terrain / History modes).
 
 Check the saved history in pgAdmin
 
-Run this in the dashboard database's Query Tool after the collector has run
-through more than one JPS update. Replace the station code if needed.
+Run this in the dashboard database's Query Tool (replace station code if needed):
 
     SELECT station_code, observed_at AT TIME ZONE 'Asia/Kuala_Lumpur' AS measured_myt,
            payload ->> 'waterLevel' AS water_level_m, first_collected_at
@@ -52,93 +77,45 @@ through more than one JPS update. Replace the station code if needed.
     WHERE feed = 'water' AND upper(station_code) = 'BKLG0002L'
     ORDER BY observed_at DESC NULLS LAST LIMIT 15;
 
-Share the web map from your laptop
+Share the web map from your laptop (Cloudflare Quick Tunnel)
 
-1. With the launcher running, open http://127.0.0.1:8782/ to preview the
-   shareable web map on this laptop. The web map includes the saved JPS and
-   news layers, district boundaries, rivers, and camera locations. Use the
-   station panel to search by name, district, or code, switch data layers, and
-   zoom to a result. Refresh reloads the map and the latest saved readings.
-   The collector continues checking its sources on its existing schedule. The full
-   local project's forecast, traffic, and custom panel stay in the local map.
-   Node.js on PATH is required for the web map to reuse the plugin's JPS renderer.
-2. For a temporary public test, install cloudflared from Cloudflare if needed.
-   Run this in a second PowerShell window and copy the HTTPS address it gives.
+1. Start a Cloudflare Quick Tunnel in a separate PowerShell window and copy the
+   HTTPS address it prints:
 
        cloudflared tunnel --url http://127.0.0.1:8782
 
-3. Leave the tunnel running. Restart the dashboard launcher from the project
-   folder using the actual HTTPS address in place of the example address.
+2. Restart the dashboard launcher with that HTTPS URL:
 
        .\Start_Selangor_Monitoring.cmd --public-base https://your-url.trycloudflare.com
 
-4. Open the HTTPS address itself to see the map and station panel together.
-   Use Open map in a new tab for the standalone GeoLibre viewer. Test from a
-   phone on mobile data. Share the HTTPS address if the map loads and its feeds
-   refresh. Keep the laptop awake, the database running, and both windows open.
-   A Quick Tunnel is temporary. Restart the launcher with the new public address
-   if the tunnel changes it.
+3. Share https://your-url.trycloudflare.com/full/ (or the bare URL for the
+   lightweight viewer). Keep PostgreSQL, the dashboard, and the tunnel running.
 
-Only port 8782 is intended for the public tunnel. It serves the published map
-and Ask Hermes when its gateway is running. Use port 8781 locally for saved feeds,
-station history, and the news refresh control. PostgreSQL stays on port 5432
-on your laptop. Anyone with the temporary public URL can view its map feeds.
-
-Connect Hermes on the same laptop
-
-Install requirements-hermes.txt in the Python environment used for the MCP
-script. Keep the combined launcher running. Add this server to the existing
-mcp_servers section in the Hermes config. Replace the paths if the dashboard
-is in a different folder or Hermes uses another Python installation.
-
-    mcp_servers:
-      selangor_monitoring:
-        command: 'C:\Users\User\AppData\Local\Programs\Python\Python313\python.exe'
-        args:
-          - 'D:\Downloads\GeoLibre\Selangor_Monitoring_Combined\services\hermes_monitoring_mcp.py'
-
-Reload Hermes and ask “Show the last five saved water levels for station
-BKLG0002L and include the measurement times in Malaysia time.” It can use the
-station_history and flood_reports tools. Both tools read the local API and
-work while the collector is running. Positioning or highlighting the web map
-from Hermes is a separate integration.
+Only port 8782 is exposed to the tunnel. Port 8781 (local API), port 8643
+(Ask Hermes gateway), and port 5432 (PostgreSQL) remain strictly local (127.0.0.1).
 
 Add Ask Hermes to the full web dashboard
 
-1. Start the dashboard as usual. Keep the dashboard and Cloudflare windows
-   open if using a shared URL. Ask Hermes is built into /full/.
-2. In a separate PowerShell tab, open this project folder. With the native
-   Hermes Agent CLI and Node.js installed, run this command:
+1. With the dashboard running, open a second PowerShell tab in this project
+   folder and run (requires Node.js and the native Hermes Agent CLI):
 
        node .\services\Start_Hermes_Chat.cjs
 
-3. On the first launch, choose and sign in to a tool-capable model provider
-   in the Hermes model picker. The launcher checks the monitoring tools
-   and starts the gateway. If you need to change models later, add
-   --configure-model to the last command. Keep the Hermes tab open.
-4. Reload the full dashboard and ask for the last five saved water levels
-   for station BKLG0002L. For a public session, open your tunnel URL with
-   /full/ at the end. For local use, open http://127.0.0.1:8782/full/.
+2. On first launch, choose and sign in to a tool-capable model provider in the
+   Hermes model picker (add --configure-model later to change models).
+3. Reload http://127.0.0.1:8782/full/ and click Ask Hermes on the bottom dock.
 
-The chat launcher uses the MCP SDK already installed in GeoLibre-Web-Source.
+The gateway runs locally on 127.0.0.1:8643 using an isolated profile under
+%LOCALAPPDATA%\SelangorDashboard\Hermes with 19 read-only monitoring MCP tools
+covering JPS stations, history, rainfall/water rankings, threshold exceedances,
+Flood Forecast, Storm Watch 48h, Road Exposure, Flood Hotspots, Flood News,
+X Social reports, Potholes (community/X/news), and clickable Show/Visualize on
+map actions. Visitors share 2 concurrent requests and up to 12 questions/minute.
 
-The gateway runs on 127.0.0.1:8643 with a separate profile under
-%LOCALAPPDATA%\SelangorDashboard\Hermes. The nine configured tools use the
-local dashboard API on 8781. Ask Hermes can find station codes, read station
-history, rank water levels, read or search saved news by place, summarize a
-district, find threshold episodes, compare station series, and show a station
-on the map. The map button opens the existing JPS station panel and zooms to
-the gauge when mapped. Water rankings use the median of daily medians over
-30 Malaysia calendar days by default and include stations with readings on
-at least three days. Threshold histories and comparisons use observations
-within a window of up to seven days.
-Visitors can chat without an account. They each start a separate conversation
-when opening the page. Visitors share two simultaneous requests and up to
-12 questions per rolling minute. The model provider configured in the private
-dashboard profile can apply its own rate limits.
+For full technical documentation, architecture, and troubleshooting, see HANDOFF.md.
 
 References
 https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
 https://geolibre.app/user-guide/embedding/
 https://hermes-agent.nousresearch.com/docs/guides/use-mcp-with-hermes
-https://hermes-agent.nousresearch.com/docs/user-guide/windows-native
+https://hermes-agent.nousresearch.com/docs/guides/windows-native
