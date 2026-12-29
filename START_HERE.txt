@@ -1,36 +1,188 @@
+===============================================================================
 Selangor Flood Monitoring Dashboard (GeoLibre + PostGIS + Ask Hermes)
+First-Time Setup & Copy-Paste Launch Guide (Windows PowerShell)
+===============================================================================
 
-Start the combined dashboard locally
+-------------------------------------------------------------------------------
+SECTION 1: ONE-TIME PREREQUISITES (NEW PC ONLY)
+-------------------------------------------------------------------------------
 
-1. Open this folder in PowerShell. Close any older dashboard launcher first.
-2. On a fresh Python installation (Python 3.10+), install dependencies once:
+Before running the dashboard for the first time on a new Windows PC, make sure
+you have:
+
+1. PostgreSQL 14+ with the PostGIS extension running on 127.0.0.1:5432
+   - Open pgAdmin 4 -> right-click Databases -> Create -> Database.
+   - Name the database exactly:
+         Selangor Geolibre Dashboard
+   - Open Query Tool on that database and run once:
+         CREATE EXTENSION IF NOT EXISTS postgis;
+   - (If you use a different database name, user, or host, set the
+     JPS_PILOT_DATABASE_URL environment variable before launching.)
+
+2. Python 3.10+ and Node.js (v18+) installed on Windows.
+
+3. Open PowerShell inside this project folder:
+   - In File Explorer, open the folder containing Start_Selangor_Monitoring.cmd.
+   - Right-click any empty space inside the folder -> click "Open in Terminal"
+     (or click the File Explorer address bar, type "powershell", and press Enter).
+
+4. Install Python dependencies (one-time only):
 
        py -m pip install -r requirements.txt
 
-3. Optional (for Google WeatherNext 3 + Combined 115-member 48h Storm Watch):
-   Run the one-time browser login with a WeatherNext-approved Google account:
+5. Optional — Enable Google WeatherNext 3 (for Combined 115-member 48h Storm Watch):
+   - Requires a WeatherNext-approved Google account (free, zero billing).
+   - Run once in PowerShell and sign in when your browser opens:
 
        py .\services\weathernext_login.py
 
-   (If skipped, Storm Watch automatically falls back to free ECMWF AIFS ENS.)
-4. Start the service with:
+   - If you skip this step, Storm Watch automatically falls back to free
+     ECMWF AIFS ENS (51 members) with no errors.
 
-       .\Start_Selangor_Monitoring.cmd
+6. Optional — API Keys (for AI filtering, pothole photo verification & live X):
+   - GEMINI_API_KEY  : Free Google AI Studio key (used for AI news/X triage,
+                       pothole photo verification, and Chinese->English summary).
+   - X_BEARER_TOKEN  : X API v2 Bearer Token for live X flood/pothole scraping.
+                       (If you do not have one, add --x-demo when launching, or
+                       leave it unset — Flood News RSS & Pothole RSS still work.)
+   - You can set them permanently in Windows Environment Variables, or set them
+     for the current PowerShell tab before launching:
 
-   Enter the local PostgreSQL password when prompted. The default database name
-   is "Selangor Geolibre Dashboard". To use another database, set
-   JPS_PILOT_DATABASE_URL before starting. Optional environment variables:
-   GEMINI_API_KEY (free AI triage & pothole photo verification) and
-   X_BEARER_TOKEN (or pass --x-demo to run without X API calls).
-5. Open http://127.0.0.1:8782/full/ for the full interactive GeoLibre dashboard
-   (or http://127.0.0.1:8782/ for the lightweight read-only viewer).
-   Open http://127.0.0.1:8781/status.json to inspect JPS feed times, Flood News,
-   X Storm Surge / Calm budget mode, and Pothole collector status.
-   For GeoLibre Desktop, install Selangor_Monitoring_Plugin.zip via
-   Settings > Manage Plugins > Install from file, then open
-   SelangorMonitoring.geolibre.
+       $env:GEMINI_API_KEY = 'paste-your-gemini-key-here'
+       $env:X_BEARER_TOKEN = 'paste-your-x-bearer-token-here'
 
-What gets saved and served
+7. Optional — Built GeoLibre Web App (for /full/ interactive dashboard):
+   - By default, the launcher looks for the compiled GeoLibre web dist at:
+         ..\..\..\GeoLibre-Web-Source\apps\geolibre-desktop\dist
+   - Copy web-plugin\selangor-monitoring-dashboard\ into:
+         <dist>\plugins\selangor-monitoring-dashboard\
+   - To use a custom path, set $env:SELANGOR_WEB_DIST = 'C:\path\to\dist'.
+
+
+-------------------------------------------------------------------------------
+SECTION 2: LAUNCH LOCALLY ON YOUR OWN PC (COPY-PASTE STEPS)
+-------------------------------------------------------------------------------
+
+Use this mode when only YOU need to view the dashboard on your own laptop/PC.
+
+--- TAB 1: Start Dashboard + All Collectors ---
+Open PowerShell inside this project folder, paste and press Enter:
+
+    .\Start_Selangor_Monitoring.cmd
+
+What happens next:
+  1. PowerShell will ask for your local PostgreSQL ("postgres") password.
+     Type it and press Enter (the cursor will not show characters as you type).
+  2. Wait ~5-15 seconds while it initializes PostGIS tables, fetches live JPS
+     feeds, starts Flood News / X / Pothole collectors, warms the Flood Hotspots
+     overlay, and starts the local web servers.
+  3. Leave Tab 1 open the entire time you use the dashboard.
+     (Closing Tab 1 stops the server and pauses JPS/news data collection.)
+
+  Tip: To launch without any live X API calls, run:
+    .\Start_Selangor_Monitoring.cmd --x-demo
+
+--- TAB 2 (Optional): Start Ask Hermes AI Chat ---
+Requires Node.js and the native Hermes Agent CLI installed.
+Open a second PowerShell tab inside this same project folder, paste and run:
+
+    node .\services\Start_Hermes_Chat.cjs
+
+What happens next:
+  1. On first launch only, Hermes opens a model picker in the terminal — choose
+     and sign in to a tool-capable model provider.
+     (To switch models later, run: node .\services\Start_Hermes_Chat.cjs --configure-model)
+  2. Wait until it prints that the gateway is ready on 127.0.0.1:8643.
+  3. Leave Tab 2 open while using Ask Hermes.
+
+--- OPEN THE DASHBOARD IN YOUR BROWSER ---
+  * Full interactive dashboard + Ask Hermes:
+        http://127.0.0.1:8782/full/
+  * Lightweight read-only map viewer:
+        http://127.0.0.1:8782/
+  * Collector & API status JSON (JPS, News, X Storm Surge/Calm, Potholes):
+        http://127.0.0.1:8781/status.json
+
+
+-------------------------------------------------------------------------------
+SECTION 3: SHARE PUBLICLY ONLINE VIA CLOUDFLARE QUICK TUNNEL (3 TABS)
+-------------------------------------------------------------------------------
+
+Use this mode to share a temporary public HTTPS link with teammates, lecturers,
+or your phone on mobile data. Install Cloudflare cloudflared once if needed:
+    winget install --id Cloudflare.cloudflared -e
+
+--- TAB 1: Start Cloudflare Quick Tunnel ---
+Open PowerShell (anywhere) and paste these 2 lines, then press Enter:
+
+    $cf = if (Get-Command cloudflared -ErrorAction SilentlyContinue) { 'cloudflared' } elseif (Test-Path 'C:\Program Files (x86)\cloudflared\cloudflared.exe') { 'C:\Program Files (x86)\cloudflared\cloudflared.exe' } else { 'C:\Program Files\cloudflared\cloudflared.exe' }
+    & $cf tunnel --url http://127.0.0.1:8782
+
+Wait a few seconds until Cloudflare prints a box containing a public URL like:
+    https://random-words-here.trycloudflare.com
+
+Copy that exact HTTPS URL (no trailing slash). Leave Tab 1 open.
+
+--- TAB 2: Start Dashboard Linked to the Public Tunnel ---
+Open a second PowerShell tab inside this project folder, paste these 2 lines,
+and press Enter:
+
+    $publicUrl = Read-Host 'Paste the Cloudflare HTTPS URL'
+    .\Start_Selangor_Monitoring.cmd --public-base $publicUrl
+
+  1. Paste the https://...trycloudflare.com URL from Tab 1 and press Enter.
+  2. Enter your local PostgreSQL password when prompted and press Enter.
+  3. Wait until the startup banner confirms port 8782 is serving with your
+     public base URL. Leave Tab 2 open.
+
+--- TAB 3 (Optional): Start Ask Hermes AI Chat ---
+Open a third PowerShell tab inside this project folder, paste and press Enter:
+
+    node .\services\Start_Hermes_Chat.cjs
+
+Leave Tab 3 open.
+
+--- SHARE YOUR LIVE PUBLIC LINK ---
+Open or share your Cloudflare URL with /full/ at the end:
+    https://random-words-here.trycloudflare.com/full/
+
+(Note: A Quick Tunnel URL changes each time Tab 1 is restarted. If you restart
+Tab 1, also restart Tab 2 with the new URL. Keep your laptop awake and all open
+PowerShell tabs running while sharing.)
+
+
+-------------------------------------------------------------------------------
+SECTION 4: ONE-CLICK WINDOWS TERMINAL LAUNCHER (OPTIONAL SHORTCUT)
+-------------------------------------------------------------------------------
+
+If you use Windows Terminal ("wt") and want ONE copy-paste command that opens
+all 3 tabs automatically inside this project folder:
+
+Run this from PowerShell inside this project folder:
+
+    $dir = (Get-Location).Path; wt -w 0 new-tab --title "1) Cloudflare Tunnel" -d "$dir" powershell -NoExit -Command "`$cf = if (Get-Command cloudflared -ErrorAction SilentlyContinue) { 'cloudflared' } elseif (Test-Path 'C:\Program Files (x86)\cloudflared\cloudflared.exe') { 'C:\Program Files (x86)\cloudflared\cloudflared.exe' } else { 'C:\Program Files\cloudflared\cloudflared.exe' }; & `$cf tunnel --url http://127.0.0.1:8782" `; new-tab --title "2) Dashboard" -d "$dir" powershell -NoExit -Command "`$publicUrl = Read-Host 'Paste the Cloudflare HTTPS URL from Tab 1'; .\Start_Selangor_Monitoring.cmd --public-base `$publicUrl" `; new-tab --title "3) Ask Hermes" -d "$dir" powershell -NoExit -Command "node .\services\Start_Hermes_Chat.cjs"
+
+This automatically opens 3 labelled tabs:
+  * Tab 1 ("1) Cloudflare Tunnel"): Starts the tunnel and prints the HTTPS URL.
+  * Tab 2 ("2) Dashboard"): Waits for you to paste that URL, then starts the app.
+  * Tab 3 ("3) Ask Hermes"): Starts the Ask Hermes MCP gateway.
+
+
+-------------------------------------------------------------------------------
+SECTION 5: STOPPING & RESTARTING SAFELY
+-------------------------------------------------------------------------------
+
+* To stop any tab cleanly: Click the tab and press Ctrl+C (or close the tab).
+* All collected JPS readings, flood news, X posts, and pothole reports are
+  saved permanently in PostgreSQL — restarting never deletes your history.
+* Note: JPS telemetry is only collected while Tab 2 (Dashboard) is running.
+  If your laptop sleeps or the terminal is closed, Storm Replay will clearly
+  show an offline gap for that period rather than faking readings.
+
+
+-------------------------------------------------------------------------------
+SECTION 6: WHAT GETS SAVED & SERVED
+-------------------------------------------------------------------------------
 
 * Live JPS Telemetry (every ~5 min): Archives deduplicated river water levels,
   rainfall gauges, telemetry alerts, siren notifications, and siren stations
@@ -66,53 +218,28 @@ What gets saved and served
   - Live Rain Runoff, Simulate Rain, Road Exposure (OSM highways, hospitals,
     Bomba, PPS), 3D Elevation DEM (30m Copernicus GLO-30), and Flood Hotspots
     (HAND + TWI + PostGIS flood history with Combined / Terrain / History modes).
+* Ask Hermes AI Assistant (19 read-only MCP tools):
+  - Runs locally on 127.0.0.1:8643 using an isolated profile under
+    %LOCALAPPDATA%\SelangorDashboard\Hermes with clickable Show/Visualize on
+    map buttons. Visitors share 2 concurrent requests and up to 12 questions/min.
 
-Check the saved history in pgAdmin
 
-Run this in the dashboard database's Query Tool (replace station code if needed):
+-------------------------------------------------------------------------------
+SECTION 7: SECURITY & DATABASE VERIFICATION
+-------------------------------------------------------------------------------
 
-    SELECT station_code, observed_at AT TIME ZONE 'Asia/Kuala_Lumpur' AS measured_myt,
-           payload ->> 'waterLevel' AS water_level_m, first_collected_at
-    FROM selangor_monitoring.jps_records
-    WHERE feed = 'water' AND upper(station_code) = 'BKLG0002L'
-    ORDER BY observed_at DESC NULLS LAST LIMIT 15;
+* Only port 8782 is intended for the public Cloudflare tunnel.
+* Port 8781 (local API), port 8643 (Ask Hermes gateway), and port 5432
+  (PostgreSQL) bind strictly to 127.0.0.1 on your PC.
+* To verify saved JPS history in pgAdmin Query Tool:
 
-Share the web map from your laptop (Cloudflare Quick Tunnel)
+      SELECT station_code, observed_at AT TIME ZONE 'Asia/Kuala_Lumpur' AS measured_myt,
+             payload ->> 'waterLevel' AS water_level_m, first_collected_at
+      FROM selangor_monitoring.jps_records
+      WHERE feed = 'water' AND upper(station_code) = 'BKLG0002L'
+      ORDER BY observed_at DESC NULLS LAST LIMIT 15;
 
-1. Start a Cloudflare Quick Tunnel in a separate PowerShell window and copy the
-   HTTPS address it prints:
-
-       cloudflared tunnel --url http://127.0.0.1:8782
-
-2. Restart the dashboard launcher with that HTTPS URL:
-
-       .\Start_Selangor_Monitoring.cmd --public-base https://your-url.trycloudflare.com
-
-3. Share https://your-url.trycloudflare.com/full/ (or the bare URL for the
-   lightweight viewer). Keep PostgreSQL, the dashboard, and the tunnel running.
-
-Only port 8782 is exposed to the tunnel. Port 8781 (local API), port 8643
-(Ask Hermes gateway), and port 5432 (PostgreSQL) remain strictly local (127.0.0.1).
-
-Add Ask Hermes to the full web dashboard
-
-1. With the dashboard running, open a second PowerShell tab in this project
-   folder and run (requires Node.js and the native Hermes Agent CLI):
-
-       node .\services\Start_Hermes_Chat.cjs
-
-2. On first launch, choose and sign in to a tool-capable model provider in the
-   Hermes model picker (add --configure-model later to change models).
-3. Reload http://127.0.0.1:8782/full/ and click Ask Hermes on the bottom dock.
-
-The gateway runs locally on 127.0.0.1:8643 using an isolated profile under
-%LOCALAPPDATA%\SelangorDashboard\Hermes with 19 read-only monitoring MCP tools
-covering JPS stations, history, rainfall/water rankings, threshold exceedances,
-Flood Forecast, Storm Watch 48h, Road Exposure, Flood Hotspots, Flood News,
-X Social reports, Potholes (community/X/news), and clickable Show/Visualize on
-map actions. Visitors share 2 concurrent requests and up to 12 questions/minute.
-
-For full technical documentation, architecture, and troubleshooting, see HANDOFF.md.
+For full technical architecture, API reference, and troubleshooting, see HANDOFF.md.
 
 References
 https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/
