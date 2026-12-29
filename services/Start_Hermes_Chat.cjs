@@ -60,7 +60,7 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/jps-water-ranking', filters));
   server.registerTool('flood_reports', {
-    description: 'Read saved flood-news reports by publication time. Use ISO times with +08:00. Preserve article URLs and location precision when citing reports.',
+    description: 'Read saved flood-news reports across Selangor, Kuala Lumpur, and Putrajaya by publication time. Use ISO times with +08:00. Preserve article URLs and location precision when citing reports.',
     inputSchema: z.object({ ...timeRange, limit: limit.default(25) }),
   }, (filters) => records('/api/flood-reports', filters));
   server.registerTool('district_overview', {
@@ -87,7 +87,7 @@ async function serveTools() {
     inputSchema: z.object({ station: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/i), metric: observationMetric }),
   }, (filters) => records('/api/station-map-action', filters));
   server.registerTool('social_flood_reports', {
-    description: 'Read saved unverified flood posts from X (Social Media) across English (en), Malay (ms), Chinese (zh), or mixed posts (including older archived posts >7 days). Optionally filter by place name, language, or ISO publication time with +08:00. Always label results as unverified social media reports, preserve the original X post URLs, and copy the returned map_action verbatim onto its own line when asked to visualize social flood reports on the map.',
+    description: 'Read saved unverified flood posts from X (Social Media) across Selangor, Kuala Lumpur, and Putrajaya in English (en), Malay (ms), Chinese (zh), or mixed posts (including older archived posts >7 days). Optionally filter by place name, language, or ISO publication time with +08:00. Always label results as unverified social media reports, preserve the original X post URLs, and copy the returned map_action verbatim onto its own line when asked to visualize social flood reports on the map.',
     inputSchema: z.object({
       place: z.string().trim().min(2).max(100).optional(),
       language: z.enum(['en', 'ms', 'zh', 'mixed']).optional(),
@@ -167,12 +167,12 @@ async function serveTools() {
     }),
   }, (filters) => records('/api/flood-hotspots', filters));
   server.registerTool('pothole_reports', {
-    description: 'Read saved Selangor pothole reports from community photo uploads (with AI verification & severity when available) and unverified X social posts, including older archived (>14d) historical potholes. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community or x_social), or ISO publication time with +08:00. Always distinguish AI-verified community uploads from unverified social posts. Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button that plots ALL matching potholes (including historical >14d reports).',
+    description: 'Read saved Selangor, Kuala Lumpur, and Putrajaya pothole reports from community photo uploads (with AI verification & severity when available), online news RSS articles (source_kind "news"), and unverified X social posts, including older archived (>14d) historical potholes. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community, x_social, or news), or ISO publication time with +08:00. Always distinguish AI-verified community uploads, online news articles, and unverified social posts. Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button that plots ALL matching potholes (including historical >14d reports).',
     inputSchema: z.object({
       district: district.optional(),
       place: z.string().trim().min(2).max(100).optional(),
       severity: z.enum(['Minor', 'Moderate', 'Severe', 'Unverified']).optional(),
-      source_kind: z.enum(['community', 'x_social']).optional(),
+      source_kind: z.enum(['community', 'x_social', 'news']).optional(),
       ...timeRange,
       limit: z.number().int().min(1).max(30).default(15),
     }),

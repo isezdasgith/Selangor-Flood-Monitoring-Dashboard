@@ -35,7 +35,7 @@
   ],
   "location_groups": [
     {
-      "name": "Official MY traffic, rescue & Selangor councils (EN/BM)",
+      "name": "Official MY traffic, rescue & Selangor/KL/Putrajaya councils (EN/BM)",
       "language": "en_ms",
       "terms": [
         "from:plustrafik",
@@ -44,12 +44,39 @@
         "from:nadmamalaysia",
         "from:JPSSelangor",
         "from:jkrselangor",
+        "from:DBKL2u",
         "from:mbsa_official",
         "from:mbpj",
         "from:mbsj_official",
         "from:mpkj_official",
         "from:MPSelayang",
         "from:mbdk_official"
+      ]
+    },
+    {
+      "name": "Kuala Lumpur and Putrajaya (EN/BM)",
+      "language": "en_ms",
+      "terms": [
+        "\"Kuala Lumpur\"",
+        "Putrajaya",
+        "Cheras",
+        "Kepong",
+        "Setapak",
+        "\"Wangsa Maju\"",
+        "Setiawangsa",
+        "Bangsar",
+        "Sentul",
+        "Brickfields",
+        "\"Sri Petaling\"",
+        "\"Bukit Jalil\"",
+        "\"Old Klang Road\"",
+        "\"Jalan Klang Lama\"",
+        "\"Jalan Kuching\"",
+        "\"Jalan Tun Razak\"",
+        "\"Desa Pandan\"",
+        "Segambut",
+        "Titiwangsa",
+        "\"Masjid Jamek\""
       ]
     },
     {
@@ -219,7 +246,18 @@
         "班达马兰",
         "英达岛",
         "武吉拉惹",
-        "绿林镇"
+        "绿林镇",
+        "吉隆坡",
+        "隆市",
+        "布城",
+        "蕉赖",
+        "甲洞",
+        "文良港",
+        "旺沙玛珠",
+        "帝沙班丹",
+        "旧巴生路",
+        "大城堡",
+        "武吉加里尔"
       ]
     },
     {

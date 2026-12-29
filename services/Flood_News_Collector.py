@@ -46,11 +46,11 @@ SOURCES = {
 }
 GOOGLE_NEWS_RSS_FEEDS = (
     ('BM', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
-        'q': '(banjir OR "banjir kilat" OR "dinaiki air") Selangor when:7d',
+        'q': '(banjir OR "banjir kilat" OR "dinaiki air") (Selangor OR "Kuala Lumpur" OR Putrajaya) when:7d',
         'hl': 'ms', 'gl': 'MY', 'ceid': 'MY:ms',
     })),
     ('EN', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
-        'q': '("flash flood" OR flooding OR flooded) Selangor when:7d',
+        'q': '("flash flood" OR flooding OR flooded) (Selangor OR "Kuala Lumpur" OR Putrajaya) when:7d',
         'hl': 'en-MY', 'gl': 'MY', 'ceid': 'MY:en',
     })),
     ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/central'),
@@ -61,7 +61,7 @@ ZH_NEWS_ADVISORY = re.compile(
     r'(?:预计|预测|警报|警告|预警|防范|演习|模拟|治水计划|防洪工程|拨款|已退水|退水了|没有水灾|无水灾|'
     r'援助|捐款|赈灾|筹款|慰问|印尼|泰国|菲律宾|越南|日本|尼泊尔|中国)'
 )
-ZH_NEWS_OUT_OF_STATE = re.compile(r'(?:吉兰丹|登嘉楼|彭亨|柔佛|槟城|霹雳|吉打|玻璃市|森美兰|马六甲|沙巴|砂拉越|吉隆坡|布城|纳闽)')
+ZH_NEWS_OUT_OF_STATE = re.compile(r'(?:吉兰丹|登嘉楼|彭亨|柔佛|槟城|霹雳|吉打|玻璃市|森美兰|马六甲|沙巴|砂拉越|纳闽)')
 ZH_NEWS_PLACE_MAP = {
     '巴生港口': 'Pelabuhan Klang', '巴生': 'Klang', '莎阿南': 'Shah Alam', '沙亚南': 'Shah Alam',
     '实达阿南': 'Setia Alam', '八打灵再也': 'Petaling Jaya', '八打灵': 'Petaling', '梳邦再也': 'Subang Jaya',
@@ -74,6 +74,20 @@ ZH_NEWS_PLACE_MAP = {
     '万津': 'Banting', '仁嘉隆': 'Jenjarum', '瓜拉冷岳': 'Kuala Langat', '雪邦': 'Sepang',
     '赛城': 'Cyberjaya', '龙溪': 'Dengkil', '瓜拉雪兰莪': 'Kuala Selangor', '瓜雪': 'Kuala Selangor',
     '适耕庄': 'Sekinchan', '沙白安南': 'Sabak Bernam', '大港': 'Sungai Besar',
+    # Kuala Lumpur & Putrajaya
+    '布城医院': 'Hospital Putrajaya', '布城': 'Putrajaya',
+    '吉隆坡': 'Kuala Lumpur', '隆市': 'Kuala Lumpur',
+    '帝沙班丹': 'Desa Pandan, Kuala Lumpur', '蕉赖': 'Cheras, Kuala Lumpur',
+    '甲洞': 'Kepong, Kuala Lumpur', '文良港': 'Setapak, Kuala Lumpur',
+    '旺沙玛珠': 'Wangsa Maju, Kuala Lumpur', '斯迪亚旺沙': 'Setiawangsa, Kuala Lumpur',
+    '孟沙': 'Bangsar, Kuala Lumpur', '班底谷': 'Bangsar, Kuala Lumpur',
+    '冼都': 'Sentul, Kuala Lumpur', '十五碑': 'Brickfields, Kuala Lumpur',
+    '大城堡': 'Sri Petaling, Kuala Lumpur', '古仔鸿图园': 'Sri Petaling, Kuala Lumpur',
+    '武吉加里尔': 'Bukit Jalil, Kuala Lumpur', '泗岩沫': 'Segambut, Kuala Lumpur',
+    '敦拉萨镇': 'Bandar Tun Razak, Kuala Lumpur', '新街场': 'Sungai Besi, Kuala Lumpur',
+    '旧巴生路': 'Old Klang Road, Kuala Lumpur', '蒂蒂旺沙': 'Titiwangsa, Kuala Lumpur',
+    '武吉免登': 'Masjid Jamek, Kuala Lumpur', '增江': 'Kepong, Kuala Lumpur',
+    '古晋路': 'Jalan Kuching, Kuala Lumpur',
 }
 ARTICLE_BODY = {
     'Sinar Harian': ('div', 'id', 'articleText'),
@@ -120,14 +134,14 @@ FLOOD_VERIFY_PROMPT = (
     'You filter news articles for a live Selangor, Malaysia flood-incident map. '
     'Err on the side of KEEPING genuine flood reports. '
     'Return is_active_flood=true if the article reports an ACTUAL current or recent flood/flash-flood incident '
-    'in Selangor (water flooding roads/homes/vehicles, burst bund/overflowing pond causing flooding, stranded motorists, '
+    'in Selangor, Kuala Lumpur, or Putrajaya (water flooding roads/homes/vehicles/hospitals, burst bund/overflowing pond causing flooding, stranded motorists, '
     'active evacuations, emergency response to an ongoing flood, or urgent recurring flood damage affecting residents). '
     'Return is_active_flood=false ONLY when there is NO active/recent flood incident being reported — specifically: '
     '(1) purely future flood-mitigation projects (building new detention ponds, budgets, contractors, 2035 strategy plans); '
     '(2) routine weather forecasts, standby readiness, drain cleaning, or flood insurance/opinion pieces with no current flood; '
     '(3) articles announcing that flooding has completely ended/subsided/been resolved; '
-    '(4) floods occurring only outside Selangor (other Malaysian states or other countries). '
-    'Also extract up to 5 specific flooded neighbourhoods/tamans/kampungs/seksyens/roads in Selangor (NOT whole districts if specific places are named) '
+    '(4) floods occurring only outside Selangor, Kuala Lumpur, and Putrajaya (other Malaysian states or other countries). '
+    'Also extract up to 5 specific flooded neighbourhoods/tamans/kampungs/seksyens/roads/hospitals in Selangor, Kuala Lumpur, or Putrajaya (NOT whole districts if specific places are named) '
     'into "specific_locations" (array of strings, empty if none). '
     'Return ONLY a single JSON object with keys: '
     '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
@@ -143,7 +157,7 @@ REGION_LIST = re.compile(r'\b(?:beberapa kawasan|kawasan(?: yang dilaporkan)? te
                          r'(?:several|multiple) (?:areas|parts)|affected areas (?:include|included|were))\b', re.I)
 OUT_OF_STATE = re.compile(r'\b(?:perak|kedah|kelantan|terengganu|pahang|johor|melaka|'
                           r'negeri sembilan|sabah|sarawak|perlis|pulau pinang|penang|'
-                          r'kuala lumpur|putrajaya|labuan)\b', re.I)
+                          r'labuan)\b', re.I)
 DATELINE = re.compile(
     r"^([A-Z][A-Z '’-]{1,40}?)(?:,\s*(?:\d{1,2}\s+[A-Z]+:\s*|[A-Z][a-z]+\s+\d{1,2}"
     r"\s*\(Bernama\)\s*[-–—]+\s*)|:\s+|\s+[–—-]\s+)",
@@ -178,9 +192,13 @@ def geocode_selangor_locality(name, town_hint=''):
 
     queries = []
     if clean_town and clean_town.lower() not in clean_name.lower():
-        queries.append(f'{clean_name}, {clean_town}, Selangor, Malaysia')
-        queries.append(f'{clean_name}, {clean_town}, Malaysia')
+        if clean_town.lower() in ('kuala lumpur', 'putrajaya'):
+            queries.append(f'{clean_name}, {clean_town}, Malaysia')
+        else:
+            queries.append(f'{clean_name}, {clean_town}, Selangor, Malaysia')
+            queries.append(f'{clean_name}, {clean_town}, Malaysia')
     queries.append(f'{clean_name}, Selangor, Malaysia')
+    queries.append(f'{clean_name}, Kuala Lumpur, Malaysia')
     coords = None
     global _LAST_GEOCODE
     for q in queries:
@@ -774,8 +792,10 @@ def classify_rss_item(item, places, *, lang='BM'):
     for p in selected:
         matches[p['name']] = p
     has_point_pin = any(not p.get('area') and p.get('coordinates') for p in matches.values())
-    has_selangor_context = bool(matches or re.search(r'\bselangor\b', text, re.I))
-    if not has_point_pin and has_selangor_context:
+    has_region_context = bool(
+        matches or re.search(r'\b(?:selangor|kuala\s+lumpur|putrajaya)\b|(?:雪兰莪|雪州|吉隆坡|隆市|布城)', text, re.I)
+    )
+    if not has_point_pin and has_region_context:
         town_hint = next((p['name'] for p in matches.values() if p.get('area')), '')
         for loc_name in extract_named_localities(text):
             coords = geocode_selangor_locality(loc_name, town_hint)

@@ -77,13 +77,13 @@ NON_SELANGOR_NOISE = re.compile(
     re.I,
 )
 SELANGOR_ANCHOR_HANDLES = re.compile(
-    r'@(?:jkrselangor|mbsa_official|mbpj|mbsj_official|mpkj_official|mpselayang|mpklang|mbdk|plustrafik|llmtrafik)\b',
+    r'@(?:jkrselangor|mbsa_official|mbpj|mbsj_official|mpkj_official|mpselayang|mpklang|mbdk|mbdk_official|dbkl2u|perbadananputra|plustrafik|llmtrafik)\b',
     re.I,
 )
 SELANGOR_HIGHWAY_ANCHOR = re.compile(
-    r'\b(?:Lebuhraya\s+Persekutuan|Lebuhraya\s+Kajang\s+SILK|KESAS|NKVE|SKVE|SUKE|LATAR|'
-    r'(?:DASH|ELITE|SILK|LDP|Guthrie)\s+(?:Highway|Expressway|Lebuhraya)|'
-    r'Lebuhraya\s+(?:DASH|ELITE|SILK|LDP|Guthrie))\b',
+    r'\b(?:Lebuhraya\s+Persekutuan|Lebuhraya\s+Kajang\s+SILK|KESAS|NKVE|SKVE|SUKE|LATAR|MRR2|AKLEH|'
+    r'(?:DASH|ELITE|SILK|LDP|DUKE|MEX|NPE|SPRINT|Guthrie)\s+(?:Highway|Expressway|Lebuhraya)|'
+    r'Lebuhraya\s+(?:DASH|ELITE|SILK|LDP|DUKE|MEX|NPE|SPRINT|Guthrie))\b',
     re.I,
 )
 MALAYSIA_CONTEXT = re.compile(
@@ -106,10 +106,11 @@ GENERIC_ROAD_SECOND_WORDS = {
 
 ROAD_PATTERN = re.compile(
     r'\b((?:Jalan|Jln\.?|Persiaran|Lebuhraya|Lebuh|Lorong|Lrg\.?)\s+[A-Za-z0-9/\-\'’]+(?:\s+[A-Za-z0-9/\-\'’]+){0,3}'
-    r'|Federal Highway|Lebuhraya Persekutuan|KESAS|NKVE|SKVE|SUKE|LATAR'
-    r'|(?:DASH|ELITE|SILK|LDP|Guthrie)\s+(?:Highway|Expressway))\b',
+    r'|Federal Highway|Lebuhraya Persekutuan|KESAS|NKVE|SKVE|SUKE|LATAR|MRR2|AKLEH'
+    r'|(?:DASH|ELITE|SILK|LDP|DUKE|MEX|NPE|SPRINT|Guthrie)\s+(?:Highway|Expressway))\b',
     re.I,
 )
+ZH_ROAD_PATTERN = re.compile(r'([\u4e00-\u9fff]{2,8}(?:大道|公路|路|花园|新村|工业区))')
 TEXT_VERIFY_PROMPT = (
     'You filter social media posts for a Selangor, Malaysia road-pothole monitoring map. '
     'Return is_valid=true ONLY if ALL of these hold: '
@@ -956,6 +957,9 @@ class PotholeCollector:
             return None
 
         road_name = extract_road_name(text)
+        zh_road_hit = ZH_ROAD_PATTERN.search(text) if not road_name else None
+        if zh_road_hit:
+            road_name = zh_road_hit.group(1)
         specific_spot = SPECIFIC_SPOT_PATTERN.search(text)
         found_places, _ = x_flood.resolve_places(text, self.places)
         has_zh_context = bool(ZH_POTHOLE_IMPACT.search(text))
@@ -1010,8 +1014,14 @@ class PotholeCollector:
         description = x_flood.clean_excerpt(raw_text, 280) or headline
         spot_label = road_name or (specific_spot.group(0).strip() if specific_spot else '')
         display_road = spot_label or locality or f'Road in {district}'
-        if spot_label and locality and locality.lower() not in spot_label.lower() and spot_label.lower() not in locality.lower():
-            display_road = f'{spot_label}, {locality}'
+        if spot_label and locality:
+            loc_head = locality.split(',', 1)[0].strip().lower()
+            if locality.lower() not in spot_label.lower() and spot_label.lower() not in locality.lower():
+                if loc_head and loc_head in spot_label.lower():
+                    if district and district.lower() not in spot_label.lower():
+                        display_road = f'{spot_label}, {district}'
+                else:
+                    display_road = f'{spot_label}, {locality}'
         ai_summary = f"AI triage: {ai_check['reason']}" if (ai_check and ai_check.get('reason')) else None
         return {
             'report_id': f'x-{identifier}',
@@ -1038,7 +1048,7 @@ class PotholeCollector:
             return 0
         feeds = (
             ('BM/EN', 'Google News Malaysia', 'https://news.google.com/rss/search?' + urlencode({
-                'q': '("jalan berlubang" OR "lubang jalan" OR pothole OR potholes) Selangor when:14d',
+                'q': '("jalan berlubang" OR "lubang jalan" OR pothole OR potholes) (Selangor OR "Kuala Lumpur" OR Putrajaya) when:14d',
                 'hl': 'ms', 'gl': 'MY', 'ceid': 'MY:ms',
             })),
             ('ZH', 'Oriental Daily', 'https://www.orientaldaily.com.my/rss/central'),
@@ -1217,8 +1227,14 @@ class PotholeCollector:
                 elapsed = (utc_now() - x_flood.parse_time(self.last_check).astimezone(UTC)).total_seconds()
                 remaining = interval - elapsed
                 if remaining > 0:
+                    # Run the free RSS news scan once on startup without consuming X API budget.
+                    try:
+                        news_saved = self.check_news_rss()
+                    except Exception:
+                        news_saved = 0
                     mins = max(1, int((remaining + 59) // 60))
-                    self.note(f'Recent pothole check completed; next check in ~{mins} min.')
+                    extra = f' ({news_saved} new pothole news pinned)' if news_saved else ''
+                    self.note(f'Recent pothole check completed{extra}; next X check in ~{mins} min.')
                     if stopped.wait(remaining):
                         return
             except ValueError:

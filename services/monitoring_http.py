@@ -227,8 +227,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             data = self.server.collector.request_refresh().result(timeout=350)
+            pothole_news = 0
+            if self.server.pothole_collector is not None:
+                try:
+                    pothole_news = self.server.pothole_collector.check_news_rss()
+                except Exception:
+                    pothole_news = 0
             errors = sum(bool(source['errors']) for source in data['sources'].values())
-            self.json({'checked': data['checked'], 'source_errors': errors})
+            self.json({'checked': data['checked'], 'source_errors': errors, 'pothole_news_added': pothole_news})
         except Exception as error:
             self.log_error('News refresh failed (%s)', type(error).__name__)
             self.json({'error': 'News refresh failed.'}, status=503)

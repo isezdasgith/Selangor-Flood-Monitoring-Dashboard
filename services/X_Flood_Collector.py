@@ -62,18 +62,18 @@ NON_INCIDENT_SOCIAL = re.compile(
     re.I,
 )
 X_FLOOD_VERIFY_PROMPT = (
-    'You filter X (Twitter) posts for a live Selangor, Malaysia flood-monitoring map. '
+    'You filter X (Twitter) posts for a live Selangor, Kuala Lumpur, and Putrajaya, Malaysia flood-monitoring map. '
     'Err on the side of KEEPING genuine flood reports: if someone is reporting an actual current/recent flood or flash flood '
-    'in Selangor (even if they also complain about politicians, warn motorists to avoid a road, or mention a burst bund/pond), '
+    'in Selangor, Kuala Lumpur, or Putrajaya (even if they also complain about politicians, warn motorists to avoid a road, or mention a burst bund/pond), '
     'return is_active_flood=true. '
-    'Return is_active_flood=false ONLY when there is NO active/recent Selangor flood incident being reported — specifically: '
+    'Return is_active_flood=false ONLY when there is NO active/recent Selangor/KL/Putrajaya flood incident being reported — specifically: '
     '(1) pure politics, mayor/MB sacking debates, or political insults/sarcasm with no ongoing flood report; '
     '(2) jokes, memes, metaphors, casual chat, or unrelated questions; '
-    '(3) posts from Indonesia (e.g. "tahan banting", Padang, Jakarta) or other Malaysian states/countries; '
+    '(3) posts from Indonesia (e.g. "tahan banting", Padang, Jakarta) or other Malaysian states/countries outside Selangor, Kuala Lumpur, and Putrajaya; '
     '(4) purely future mitigation/detention pond projects, routine drain cleaning, standby readiness ("keadaan terkawal"), '
     'already-resolved floods, or throwbacks to old floods weeks ago; '
-    '(5) generic "Klang Valley" posts that do not name any specific Selangor area/road/town. '
-    'Also extract up to 5 specific affected Selangor locations/roads/towns mentioned (empty array if none) into "specific_locations". '
+    '(5) generic "Klang Valley" posts that do not name any specific Selangor, KL, or Putrajaya area/road/town. '
+    'Also extract up to 5 specific affected Selangor, KL, or Putrajaya locations/roads/towns mentioned (empty array if none) into "specific_locations". '
     'Return ONLY a single JSON object with keys: '
     '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
     '"specific_locations" (array of strings), and "reason" (one concise sentence under 120 characters).'
@@ -83,7 +83,7 @@ ZH_IMPACT = re.compile(r'(?:突发水灾|闪电水灾|发生水灾|严重水灾|
 ZH_NEGATED = re.compile(r'(?:没有水灾|没水灾|无水灾|没有淹水|没淹水|无积水|没有积水|已退水|退水了|并非水灾)')
 ZH_FORECAST = re.compile(r'(?:预计|预测|警报|警告|预警|可能发生水灾|水灾风险|防范水灾|演习|模拟)')
 ZH_SHELTER = re.compile(r'(?:临时疏散中心|疏散中心|安顿中心|救灾中心)')
-ZH_OUT_OF_STATE = re.compile(r'(?:吉兰丹|登嘉楼|彭亨|柔佛|槟城|霹雳|吉打|玻璃市|森美兰|马六甲|沙巴|砂拉越|吉隆坡|布城|纳闽)')
+ZH_OUT_OF_STATE = re.compile(r'(?:吉兰丹|登嘉楼|彭亨|柔佛|槟城|霹雳|吉打|玻璃市|森美兰|马六甲|沙巴|砂拉越|纳闽)')
 
 # Chinese aliases mapped to canonical place/area names in Flood_News_Places.json or Flood_News_Areas.geojson.
 ZH_PLACE_ALIASES = {
@@ -133,6 +133,32 @@ ZH_PLACE_ALIASES = {
     '适耕庄': 'Sekinchan',
     '大港': 'Sungai Besar',
     '沙白安南': 'Sabak Bernam',
+    # Kuala Lumpur & Putrajaya
+    '布城医院': 'Hospital Putrajaya',
+    '布城': 'Putrajaya',
+    '吉隆坡': 'Kuala Lumpur',
+    '隆市': 'Kuala Lumpur',
+    '帝沙班丹': 'Desa Pandan, Kuala Lumpur',
+    '蕉赖': 'Cheras, Kuala Lumpur',
+    '甲洞': 'Kepong, Kuala Lumpur',
+    '文良港': 'Setapak, Kuala Lumpur',
+    '旺沙玛珠': 'Wangsa Maju, Kuala Lumpur',
+    '斯迪亚旺沙': 'Setiawangsa, Kuala Lumpur',
+    '孟沙': 'Bangsar, Kuala Lumpur',
+    '班底谷': 'Bangsar, Kuala Lumpur',
+    '冼都': 'Sentul, Kuala Lumpur',
+    '十五碑': 'Brickfields, Kuala Lumpur',
+    '大城堡': 'Sri Petaling, Kuala Lumpur',
+    '古仔鸿图园': 'Sri Petaling, Kuala Lumpur',
+    '武吉加里尔': 'Bukit Jalil, Kuala Lumpur',
+    '泗岩沫': 'Segambut, Kuala Lumpur',
+    '敦拉萨镇': 'Bandar Tun Razak, Kuala Lumpur',
+    '新街场': 'Sungai Besi, Kuala Lumpur',
+    '旧巴生路': 'Old Klang Road, Kuala Lumpur',
+    '蒂蒂旺沙': 'Titiwangsa, Kuala Lumpur',
+    '武吉免登': 'Masjid Jamek, Kuala Lumpur',
+    '增江': 'Kepong, Kuala Lumpur',
+    '古晋路': 'Jalan Kuching, Kuala Lumpur',
 }
 
 # Supplementary named localities that are common flood hotspots in X posts (EN/BM/ZH).
