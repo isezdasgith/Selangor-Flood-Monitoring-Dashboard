@@ -43,14 +43,20 @@ TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 TLS.load_default_certs()
 
 POTHOLE_IMPACT = re.compile(
-    r'\b(?:jalan berlubang|lubang besar|lubang jalan|jalan rosak|jalan pecah|potholes?|road damage|damaged road)\b',
+    r'\b(?:'
+    r'(?:jalan|jln\.?|laluan|lebuhraya|lorong)(?:\s+[a-z0-9/\-\'’]+){0,4}\s+(?:berlubang|rosak|pecah|berlopak)|'
+    r'berlubang\s+(?:teruk|besar|dalam)|'
+    r'lubang\s+(?:besar|jalan|dalam)|'
+    r'pothol(?:e|es|ed)|sinkholes?|road\s+damage|damaged\s+road'
+    r')\b',
     re.I,
 )
 ZH_POTHOLE_IMPACT = re.compile(r'(?:路洞|马路破洞|道路坑洞|路坑|路面破损|大坑|马路破)')
 FIXED_NOTE = re.compile(
-    r'\b(?:telah diturap|sudah diturap|telah dibaiki|sudah dibaiki|sudah ditampal|telah ditampal|'
-    r'patched|repaired|fixed|already fixed|thank(?:s| you).{0,30}(?:fix|patch|repair)|'
-    r'terima kasih.{0,35}(?:baiki|turap|tampal|tindakan))\b',
+    r'\b(?:telah\s+diturap|sudah\s+diturap|diturap\s+semula|telah\s+dibaiki|sudah\s+dibaiki|'
+    r'sudah\s+ditampal|telah\s+ditampal|resurfaced|patched|repaired|fixed|already\s+fixed|'
+    r'thank(?:s| you).{0,30}(?:fix|patch|repair|resurface)|'
+    r'terima\s+kasih.{0,35}(?:baiki|turap|tampal|tindakan))\b',
     re.I,
 )
 ZH_FIXED_NOTE = re.compile(r'(?:已修补|已修复|已经铺好|已重铺|感谢.*修补)')

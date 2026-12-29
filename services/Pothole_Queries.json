@@ -8,12 +8,16 @@
   ],
   "initial_lookback_minutes": 180,
   "pothole_terms": [
-    "\"jalan berlubang\"",
+    "(jalan berlubang)",
+    "(laluan berlubang)",
     "\"lubang besar\"",
-    "\"jalan rosak\"",
+    "\"lubang jalan\"",
+    "(jalan rosak)",
     "\"jalan pecah\"",
     "pothole",
-    "potholes"
+    "potholes",
+    "potholed",
+    "sinkhole"
   ],
   "chinese_pothole_terms": [
     "路洞",
@@ -47,20 +51,23 @@
         "SILK",
         "\"Shah Alam\"",
         "\"Petaling Jaya\"",
-        "\"Subang Jaya\"",
-        "Klang",
-        "Puchong",
-        "Kajang"
+        "Subang",
+        "Klang"
       ]
     },
     {
       "name": "Selangor Outer Districts & Towns (EN/BM)",
       "language": "en_ms",
       "terms": [
+        "Puchong",
+        "Kajang",
         "Gombak",
         "Selayang",
         "Rawang",
         "Ampang",
+        "Cheras",
+        "Kepong",
+        "Setapak",
         "Bangi",
         "Semenyih",
         "Banting",
