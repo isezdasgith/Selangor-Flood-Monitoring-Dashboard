@@ -122,7 +122,9 @@ TEXT_VERIFY_PROMPT = (
     'Return ONLY a single JSON object with keys: '
     '"is_valid" (boolean), "confidence" (integer 0 to 100), '
     '"road_name" (clean specific road/highway/spot name or ""), '
-    '"locality" (specific Selangor taman/town/area or ""), and '
+    '"locality" (specific Selangor/KL/Putrajaya taman/town/area or ""), '
+    '"headline_en" (concise English translation if the text is in Chinese, else ""), '
+    '"summary_en" (concise English summary if the text is in Chinese, else ""), and '
     '"reason" (one concise English summary under 120 characters).'
 )
 SPECIFIC_SPOT_PATTERN = re.compile(
@@ -472,6 +474,8 @@ def _parse_text_verify_json(text):
         'confidence': confidence,
         'road_name': ' '.join(str(parsed.get('road_name') or '').split())[:80],
         'locality': ' '.join(str(parsed.get('locality') or '').split())[:80],
+        'headline_en': ' '.join(str(parsed.get('headline_en') or '').split())[:180],
+        'summary_en': ' '.join(str(parsed.get('summary_en') or '').split())[:300],
         'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
     }
 
@@ -614,13 +618,17 @@ def map_features(reports, *, public_origin='', as_of=None, include_historical=Fa
             source_label = item.get('verification_status') or 'Online news (RSS)'
         else:
             source_label = 'X (Social Media) · unverified'
+        hl_en = item.get('headline_en')
+        desc_en = item.get('description_en')
+        orig_hl = item.get('headline') or 'Reported pothole'
+        orig_desc = item.get('description') or orig_hl
         props = {
             'Location': item.get('road_name') or item.get('district') or 'Selangor road',
             'District': item_dist,
             'Verification': item.get('verification_status') or 'Unverified',
             'Severity': severity,
-            'Headline': item.get('headline') or 'Reported pothole',
-            'Description': item.get('description') or item.get('headline') or '',
+            'Headline': hl_en or orig_hl,
+            'Description': desc_en or orig_desc,
             'Language': x_flood.LANGUAGE_LABELS.get(item.get('language') or 'unknown', 'Unspecified'),
             'Reported (MYT)': published.strftime('%d %b %Y, %H:%M MYT'),
             'Report age': age_label,
@@ -632,6 +640,11 @@ def map_features(reports, *, public_origin='', as_of=None, include_historical=Fa
             'fill': color,
             'stroke': '#2e1065' if is_historical else '#1f1305',
         }
+        if hl_en:
+            props['Original headline (ZH)'] = orig_hl
+            if desc_en and orig_desc != orig_hl:
+                props['Original text (ZH)'] = orig_desc
+            props['Translation'] = item.get('translation_note') or 'Auto-translated from Chinese'
         if item.get('ai_confidence') is not None:
             props['AI confidence'] = f"{item['ai_confidence']}%"
         if item.get('ai_reason'):
@@ -1023,7 +1036,18 @@ class PotholeCollector:
                 else:
                     display_road = f'{spot_label}, {locality}'
         ai_summary = f"AI triage: {ai_check['reason']}" if (ai_check and ai_check.get('reason')) else None
-        return {
+        hl_en, desc_en, tr_note = None, None, None
+        try:
+            import zh_translator
+            hl_en, desc_en, tr_note = zh_translator.ensure_english_fields(
+                headline,
+                description,
+                ai_headline_en=(ai_check or {}).get('headline_en'),
+                ai_description_en=(ai_check or {}).get('summary_en'),
+            )
+        except Exception:
+            pass
+        result = {
             'report_id': f'x-{identifier}',
             'source_kind': 'x_social',
             'url': f'https://x.com/i/web/status/{identifier}',
@@ -1041,6 +1065,13 @@ class PotholeCollector:
             'precision': precision,
             'demo': False,
         }
+        if hl_en:
+            result['headline_en'] = hl_en
+        if desc_en:
+            result['description_en'] = desc_en
+        if tr_note:
+            result['translation_note'] = tr_note
+        return result
 
     def check_news_rss(self):
         """Scrape free Google News RSS (BM/EN) + Oriental Daily Central/Society ZH RSS for Selangor potholes."""
@@ -1091,7 +1122,31 @@ class PotholeCollector:
                     classified['source_kind'] = 'news'
                     classified['url'] = entry['url']
                     classified['headline'] = entry['headline'][:120]
+                    classified['description'] = entry['description'][:280]
                     classified['verification_status'] = f"Online news ({entry['publisher']})"
+                    try:
+                        import zh_translator
+                        from_gemini = '(Gemini)' in str(classified.get('translation_note') or '')
+                        hl_en, desc_en, tr_note = zh_translator.ensure_english_fields(
+                            classified['headline'],
+                            classified['description'],
+                            ai_headline_en=classified.get('headline_en') if from_gemini else None,
+                            ai_description_en=classified.get('description_en') if from_gemini else None,
+                        )
+                        if hl_en:
+                            classified['headline_en'] = hl_en
+                        else:
+                            classified.pop('headline_en', None)
+                        if desc_en:
+                            classified['description_en'] = desc_en
+                        else:
+                            classified.pop('description_en', None)
+                        if tr_note:
+                            classified['translation_note'] = tr_note
+                        else:
+                            classified.pop('translation_note', None)
+                    except Exception:
+                        pass
                     items_to_save.append(classified)
         if items_to_save:
             self.store.save_pothole_reports(items_to_save, utc_now())

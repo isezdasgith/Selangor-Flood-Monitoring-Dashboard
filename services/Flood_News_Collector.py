@@ -145,7 +145,10 @@ FLOOD_VERIFY_PROMPT = (
     'into "specific_locations" (array of strings, empty if none). '
     'Return ONLY a single JSON object with keys: '
     '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
-    '"specific_locations" (array of strings), and "reason" (one concise sentence under 120 characters).'
+    '"specific_locations" (array of strings), '
+    '"headline_en" (concise English translation of the headline if it is in Chinese, else ""), '
+    '"summary_en" (1-2 sentence English summary if the text is in Chinese, else ""), and '
+    '"reason" (one concise sentence under 120 characters).'
 )
 _GEOCODE_LOCK = threading.Lock()
 _GEOCODE_CACHE = {}
@@ -298,6 +301,8 @@ def verify_flood_news_article(headline, paragraphs):
                 'is_active_flood': parsed['is_active_flood'],
                 'confidence': conf,
                 'specific_locations': locs,
+                'headline_en': ' '.join(str(parsed.get('headline_en') or '').split())[:180],
+                'summary_en': ' '.join(str(parsed.get('summary_en') or '').split())[:300],
                 'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
             }
         except HTTPError as err:
@@ -844,7 +849,18 @@ def classify_rss_item(item, places, *, lang='BM'):
 
     words = desc.split()
     short_desc = ' '.join(words[:25]) + ('…' if len(words) > 25 else '')
-    return {
+    hl_en, desc_en, tr_note = None, None, None
+    try:
+        import zh_translator
+        hl_en, desc_en, tr_note = zh_translator.ensure_english_fields(
+            headline,
+            short_desc or headline,
+            ai_headline_en=(ai_verdict or {}).get('headline_en'),
+            ai_description_en=(ai_verdict or {}).get('summary_en'),
+        )
+    except Exception:
+        pass
+    report = {
         'url': url,
         'source': f'{publisher} (RSS)',
         'headline': headline,
@@ -855,6 +871,13 @@ def classify_rss_item(item, places, *, lang='BM'):
         'location_review': sorted(review),
         'lead_digest': '',
     }
+    if hl_en:
+        report['headline_en'] = hl_en
+    if desc_en:
+        report['description_en'] = desc_en
+    if tr_note:
+        report['translation_note'] = tr_note
+    return report
 
 
 def check_google_news_rss(seen, places):
@@ -938,9 +961,14 @@ def map_features(reports, areas, as_of=None, *, include_historical=False, distri
             colour = '#a855f7'
         else:
             _, band, colour = next((b for b in AGE_BANDS if age_days < b[0]), AGE_BANDS[-1])
+        hl_en = newest.get('headline_en')
+        desc_en = newest.get('description_en')
+        orig_hl = newest['headline']
+        orig_desc = newest.get('description') or orig_hl
         properties = {
-            'Location': name, 'Alert': 'Reported flooding', 'Headline': newest['headline'], 'Sources': ', '.join(sources),
-            'Description': newest.get('description') or newest['headline'],
+            'Location': name, 'Alert': 'Reported flooding',
+            'Headline': hl_en or orig_hl, 'Sources': ', '.join(sources),
+            'Description': desc_en or orig_desc,
             'Published (MYT)': published.strftime('%d %b %Y, %H:%M MYT'), 'News age': band,
             'Archive status': 'Historical (>7d archived)' if is_historical else 'Recent (≤7d)',
             'is_historical': is_historical,
@@ -948,6 +976,11 @@ def map_features(reports, areas, as_of=None, *, include_historical=False, distri
             'Incident date': date.fromisoformat(day).strftime('%d %b %Y') if day else 'Not stated',
             'marker-color': colour, 'fill': colour, 'stroke': colour if place.get('area') else ('#f3e8ff' if is_historical else '#17202e'),
         }
+        if hl_en:
+            properties['Original headline (ZH)'] = orig_hl
+            if desc_en and orig_desc != orig_hl:
+                properties['Original text (ZH)'] = orig_desc
+            properties['Translation'] = newest.get('translation_note') or 'Auto-translated from Chinese'
         if newest.get('location_review'):
             properties['Locations to review'] = ' · '.join(newest['location_review'])
         if place.get('reference'):

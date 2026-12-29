@@ -34,7 +34,7 @@ A real-time flood monitoring, forecasting, and geospatial intelligence dashboard
 | `services/storm_replay.py`, `services/storm_replay_ui.js` | Past-Storm "Time Machine" Replay engine & interactive playback bar from PostGIS JPS, Flood News, and X archives |
 | `services/road_impact.py`, `services/road_impact_ui.js` | OSM highway, hospital, Bomba, and PPS flood exposure overlay |
 | `services/dashboard_startup.js` | Unified 10-button responsive bottom dock, dedicated `Reports & News` card, dark-contrast JPS controls, and fullscreen overlay management |
-| `services/Flood_News_Collector.py`, `services/X_Flood_Collector.py`, `services/Pothole_Collector.py`, `services/local_geocoder.py`, `services/gemini_rate_limit.py` | Flood news (direct + Google News BM/EN + Oriental Daily ZH RSS), storm-adaptive multilingual X, pothole RSS/X/Gemini Vision collectors, local OSM road geocoder, and shared free-tier rate pacing |
+| `services/Flood_News_Collector.py`, `services/X_Flood_Collector.py`, `services/Pothole_Collector.py`, `services/local_geocoder.py`, `services/zh_translator.py`, `services/gemini_rate_limit.py` | Flood news (direct + Google News BM/EN + Oriental Daily ZH RSS), storm-adaptive multilingual X, pothole RSS/X/Gemini Vision collectors, local OSM road geocoder, free Chinese-to-English auto-translation, and shared free-tier rate pacing |
 | `services/Start_Hermes_Chat.cjs`, `services/hermes_chat.py`, `services/hermes_panel.*` | 19-tool Node MCP server, isolated Hermes gateway launcher, rate-limited chat proxy, and browser chat UI |
 | `HANDOFF.md`, `START_HERE.txt` | Full technical handoff, runbooks, troubleshooting, and database verification queries |
 

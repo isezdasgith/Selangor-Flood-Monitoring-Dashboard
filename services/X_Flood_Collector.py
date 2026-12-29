@@ -76,7 +76,10 @@ X_FLOOD_VERIFY_PROMPT = (
     'Also extract up to 5 specific affected Selangor, KL, or Putrajaya locations/roads/towns mentioned (empty array if none) into "specific_locations". '
     'Return ONLY a single JSON object with keys: '
     '"is_active_flood" (boolean), "confidence" (integer 0 to 100), '
-    '"specific_locations" (array of strings), and "reason" (one concise sentence under 120 characters).'
+    '"specific_locations" (array of strings), '
+    '"headline_en" (concise English translation if the post is in Chinese, else ""), '
+    '"summary_en" (concise English summary if the post is in Chinese, else ""), and '
+    '"reason" (one concise sentence under 120 characters).'
 )
 
 ZH_IMPACT = re.compile(r'(?:突发水灾|闪电水灾|发生水灾|严重水灾|水灾|淹水|水淹|道路积水|严重积水|积水|河水泛滥|水位上涨|大水)')
@@ -445,6 +448,8 @@ def verify_x_flood_post(raw_text):
                 'is_active_flood': parsed['is_active_flood'],
                 'confidence': conf,
                 'specific_locations': locs,
+                'headline_en': ' '.join(str(parsed.get('headline_en') or '').split())[:180],
+                'summary_en': ' '.join(str(parsed.get('summary_en') or '').split())[:300],
                 'reason': ' '.join(str(parsed.get('reason') or '').split())[:140],
             }
         except HTTPError as err:
@@ -509,6 +514,7 @@ def classify_post(post, places, *, demo=False, ai_verifier=None):
                 review.update(place['name'] for place in found)
 
     # Stage-2 semantic check for non-demo posts with candidate map pins/outlines.
+    ai_verdict = None
     if matches and not demo:
         verifier = ai_verifier if ai_verifier is not None else verify_x_flood_post
         ai_verdict = verifier(raw_text) if verifier else None
@@ -550,7 +556,19 @@ def classify_post(post, places, *, demo=False, ai_verifier=None):
     )
     description = clean_excerpt(raw_text, 280) or headline
     linked_source = extract_linked_source(post)
-    return {
+    hl_en, desc_en, tr_note = None, None, None
+    if matches and not demo and CJK_CHAR.search(raw_text):
+        try:
+            import zh_translator
+            hl_en, desc_en, tr_note = zh_translator.ensure_english_fields(
+                headline,
+                description,
+                ai_headline_en=(ai_verdict or {}).get('headline_en'),
+                ai_description_en=(ai_verdict or {}).get('summary_en'),
+            )
+        except Exception:
+            pass
+    report = {
         'post_id': identifier,
         'url': f'https://x.com/i/web/status/{identifier}' if not demo else 'https://x.com/search?q=banjir+selangor',
         'linked_source': linked_source,
@@ -565,6 +583,13 @@ def classify_post(post, places, *, demo=False, ai_verifier=None):
         'location_review': sorted(review),
         'demo': demo,
     }
+    if hl_en:
+        report['headline_en'] = hl_en
+    if desc_en:
+        report['description_en'] = desc_en
+    if tr_note:
+        report['translation_note'] = tr_note
+    return report
 
 
 def map_features(reports, areas, as_of=None, *, include_historical=False, district=None):
@@ -614,13 +639,17 @@ def map_features(reports, areas, as_of=None, *, include_historical=False, distri
         else:
             _, band, colour = next((b for b in SOCIAL_AGE_BANDS if age_days < b[0]), SOCIAL_AGE_BANDS[-1])
         is_demo = bool(newest.get('demo'))
+        hl_en = newest.get('headline_en')
+        desc_en = newest.get('description_en')
+        orig_hl = newest['headline']
+        orig_desc = newest.get('description') or orig_hl
         properties = {
             'Location': name,
             'Alert': 'Simulated social report (demo)' if is_demo else 'Social media report (X) · unverified',
-            'Headline': newest['headline'],
+            'Headline': hl_en or orig_hl,
             'Language': ', '.join(languages),
             'Sources': ', '.join(sources),
-            'Description': newest.get('description') or newest['headline'],
+            'Description': desc_en or orig_desc,
             'Published (MYT)': published.strftime('%d %b %Y, %H:%M MYT'),
             'News age': band,
             'Archive status': 'Historical (>7d archived)' if is_historical else 'Recent (≤7d)',
@@ -633,6 +662,11 @@ def map_features(reports, areas, as_of=None, *, include_historical=False, distri
             'fill': colour,
             'stroke': colour if place.get('area') else '#f5f3ff',
         }
+        if hl_en:
+            properties['Original headline (ZH)'] = orig_hl
+            if desc_en and orig_desc != orig_hl:
+                properties['Original text (ZH)'] = orig_desc
+            properties['Translation'] = newest.get('translation_note') or 'Auto-translated from Chinese'
         if newest.get('linked_source'):
             properties['Linked source'] = newest['linked_source']
         if newest.get('location_review'):
