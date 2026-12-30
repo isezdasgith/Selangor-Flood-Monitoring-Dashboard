@@ -475,24 +475,47 @@
   }
 
   let lastCountHorizon = null;
-  let lastCountValue = null;
+  let lastCountSummary = null; // { rain, tide }
+
+  function applyZoneCountNote(summary) {
+    if (!note || !summary) return;
+    const rain = summary.rain || 0;
+    const tide = summary.tide || 0;
+    if (rain === 0 && tide === 0) {
+      note.textContent = '· All clear (0 active zones)';
+      note.style.color = '#34d399';
+      note.title = 'No active rain-flood or coastal high-tide alerts.';
+    } else if (rain === 0 && tide > 0) {
+      note.textContent = `· 0 rain floods · ${tide} coastal high-tide (dry)`;
+      note.style.color = '#38bdf8';
+      note.title = 'Blue dots are coastal sluice gates raised by Port Klang ocean high tide with no local rain (not rain flooding). Click Accuracy & Tide to view high-tide times.';
+    } else if (rain > 0 && tide > 0) {
+      note.textContent = `· ${rain} flood zone${rain === 1 ? '' : 's'} · ${tide} high-tide (dry)`;
+      note.style.color = '#fbbf24';
+      note.title = 'Yellow/orange/red zones are active rain or river flood alerts; cyan/blue dots are dry coastal ocean high-tide alerts.';
+    } else {
+      note.textContent = `· ${rain} active flood zone${rain === 1 ? '' : 's'}`;
+      note.style.color = '#fbbf24';
+      note.title = 'Active rain or rising-river flood zones.';
+    }
+  }
 
   async function refreshZoneCount(h) {
     try {
       const res = await fetch(`/map/flood-forecast-stations.geojson?horizon=${encodeURIComponent(h)}`, { cache: 'no-store' });
       if (!res.ok) return;
       const gj = await res.json();
-      const cnt = Array.isArray(gj?.features) ? gj.features.length : 0;
+      const feats = Array.isArray(gj?.features) ? gj.features : [];
+      let rain = 0;
+      let tide = 0;
+      for (const f of feats) {
+        if (f?.properties?.dry_tidal) tide += 1;
+        else rain += 1;
+      }
       lastCountHorizon = Number(h);
-      lastCountValue = cnt;
+      lastCountSummary = { rain, tide };
       if (Number(h) === activeHorizon && note && placedSpots.length === 0) {
-        if (cnt === 0) {
-          note.textContent = '· All clear (0 active zones)';
-          note.style.color = '#34d399';
-        } else {
-          note.textContent = `· ${cnt} active zone${cnt === 1 ? '' : 's'}`;
-          note.style.color = '#fbbf24';
-        }
+        applyZoneCountNote(lastCountSummary);
       }
     } catch {}
   }
@@ -507,14 +530,13 @@
       if (placedSpots.length > 0) {
         note.textContent = `· ${placedSpots.length} rain spot${placedSpots.length > 1 ? 's' : ''}`;
         note.style.color = '#fde68a';
-      } else if (lastCountHorizon === activeHorizon && lastCountValue !== null) {
-        note.textContent = lastCountValue === 0
-          ? '· All clear (0 active zones)'
-          : `· ${lastCountValue} active zone${lastCountValue === 1 ? '' : 's'}`;
-        note.style.color = lastCountValue === 0 ? '#34d399' : '#fbbf24';
+        note.title = '';
+      } else if (lastCountHorizon === activeHorizon && lastCountSummary !== null) {
+        applyZoneCountNote(lastCountSummary);
       } else {
         note.textContent = '· Tide-aware ML v2';
         note.style.color = '#93abc2';
+        note.title = '';
         void refreshZoneCount(activeHorizon);
       }
     }

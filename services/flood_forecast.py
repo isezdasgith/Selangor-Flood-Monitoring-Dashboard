@@ -63,6 +63,46 @@ RISK_STYLES = {
         'stroke-opacity': 0.96, 'stroke-width': 2.5, 'pin': '#ef4444', 'pin-stroke': '#450a0a',
     },
 }
+DRY_TIDAL_STYLE = {
+    'fill': '#0284c7', 'fill-opacity': 0.30, 'stroke': '#38bdf8',
+    'stroke-opacity': 0.85, 'stroke-width': 1.8, 'pin': '#0ea5e9', 'pin-stroke': '#082f49',
+}
+DRY_TIDAL_RAMP = (
+    (1.00, '#7dd3fc', 0.08),
+    (0.75, '#38bdf8', 0.13),
+    (0.50, '#0ea5e9', 0.19),
+    (0.28, '#0284c7', 0.26),
+)
+
+
+def _is_dry_tidal_alert(st):
+    """True when a coastal/tidal gauge is elevated purely by ocean high tide with dry local weather."""
+    if not (st.get('is_tidal') or st.get('coastal')):
+        return False
+    if str(st.get('station_code') or '').startswith('DEMO-'):
+        return False
+    if st.get('sensor_spike'):
+        return False
+    if float(st.get('rain_3h_mm') or 0.0) >= 5.0:
+        return False
+    if int(st.get('flash_flood_prob_pct') or 0) >= 15:
+        return False
+    if float(st.get('future_rain_lift_m') or 0.0) > 0.01:
+        return False
+    if float(st.get('upstream_lift_m') or 0.0) > 0.01:
+        return False
+    return True
+
+
+def _dry_tidal_risk_label(st):
+    cat = str(st.get('current_category') or '').lower()
+    if cat == 'danger' or st.get('risk_level') == 'Critical':
+        lvl = 'JPS Danger level'
+    elif cat == 'warning' or st.get('risk_level') == 'High':
+        lvl = 'JPS Warning level'
+    else:
+        lvl = 'JPS Alert level'
+    return f'Ocean High Tide · {lvl} (Dry — not rain flooding)'
 
 GRADIENT_RAMPS = {
     'Critical': (
@@ -1280,7 +1320,8 @@ class FloodForecaster:
 
         for st in notable:
             lon, lat = st['coordinates']
-            ramp = GRADIENT_RAMPS.get(st['risk_level'], GRADIENT_RAMPS['Low'])
+            dry_tidal = _is_dry_tidal_alert(st)
+            ramp = DRY_TIDAL_RAMP if dry_tidal else GRADIENT_RAMPS.get(st['risk_level'], GRADIENT_RAMPS['Low'])
             max_km = st['spread_km']
             ml = st.get('ml_pred')
             if ml and ml.get('alert_prob_pct') is not None:
@@ -1312,11 +1353,22 @@ class FloodForecaster:
                 elev_note = f" · ground ~{st['dem_elev_m']:.1f} m ASL" if st.get('dem_elev_m') is not None else ''
                 spread_desc = f"~{max_km:.1f} km reach ({align_note}{elev_note})"
 
+            cause_text = (
+                'Ocean high tide (dry — 0 mm rain, not rain flooding)'
+                if dry_tidal else (
+                    'Compound: ocean high tide + active rainfall'
+                    if (st.get('is_tidal') or st.get('coastal')) and float(st.get('rain_3h_mm') or 0.0) >= 5.0
+                    else 'Active rainfall / rising river'
+                )
+            )
+            zone_tag = 'Coastal High-Tide Zone (Dry)' if dry_tidal else 'Terrain Risk Zone'
             base_props = {
-                'Location': f"{st['station_name']} · {st['district']} (Terrain Risk Zone)",
+                'Location': f"{st['station_name']} · {st['district']} ({zone_tag})",
                 'District': st['district'],
                 'Time outlook': data['horizon_label'],
-                'Risk level': f"{st['risk_level']} (Experimental)",
+                'Risk level': _dry_tidal_risk_label(st) if dry_tidal else f"{st['risk_level']} (Experimental)",
+                'Cause': cause_text,
+                'dry_tidal': dry_tidal,
                 'Estimated spread': spread_desc,
                 'AI Alert chance': ml_text,
                 'Flash flood chance': st['flash_flood_text'],
@@ -2120,12 +2172,23 @@ class FloodForecaster:
                 continue
             if not _is_notable_watch_station(st, include_spikes=True):
                 continue
-            style = RISK_STYLES[st['risk_level']]
+            dry_tidal = _is_dry_tidal_alert(st)
+            style = DRY_TIDAL_STYLE if dry_tidal else RISK_STYLES[st['risk_level']]
             th = st['thresholds_m']
             th_parts = [f"{k.title()} {th[k]:.2f}m" for k in ('alert', 'warning', 'danger') if th.get(k) is not None]
             risk_label = (
                 'Low (Unconfirmed sensor jump)' if st.get('sensor_spike')
-                else f"{st['risk_level']} (Experimental)"
+                else (_dry_tidal_risk_label(st) if dry_tidal else f"{st['risk_level']} (Experimental)")
+            )
+            cause_text = (
+                'Ocean high tide (dry — no local rain flooding)'
+                if dry_tidal else (
+                    'Unconfirmed single-reading sensor jump' if st.get('sensor_spike') else (
+                        'Compound: ocean high tide + active rainfall'
+                        if (st.get('is_tidal') or st.get('coastal')) and float(st.get('rain_3h_mm') or 0.0) >= 5.0
+                        else 'Active rainfall / rising river'
+                    )
+                )
             )
             ml = st.get('ml_pred')
             if ml and ml.get('alert_prob_pct') is not None:
@@ -2143,6 +2206,8 @@ class FloodForecaster:
                 'District': st['district'],
                 'Time outlook': data['horizon_label'],
                 'Risk level': risk_label,
+                'Cause': cause_text,
+                'dry_tidal': dry_tidal,
                 'Reading check': st['mfd_text'],
                 'AI Alert chance': ml_text,
                 'Flash flood chance': st['flash_flood_text'],
@@ -2232,6 +2297,7 @@ class FloodForecaster:
                     'basin': s.get('basin'),
                     'api_7d': s['api_text'],
                     'coastal_zone': s['coastal'],
+                    'dry_tidal': _is_dry_tidal_alert(s),
                     'rain_3h_mm': s['rain_3h_mm'],
                     'observed_at_myt': s['observed_at_myt'],
                 }

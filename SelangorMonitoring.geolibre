@@ -10496,6 +10496,10 @@
             "hover": true
           },
           {
+            "field": "Cause",
+            "hover": true
+          },
+          {
             "field": "Time outlook",
             "hover": true
           },
@@ -363682,6 +363686,10 @@
             "hover": true
           },
           {
+            "field": "Cause",
+            "hover": true
+          },
+          {
             "field": "Time outlook",
             "hover": true
           },
@@ -366619,6 +366627,10 @@
           {
             "label": "Critical",
             "color": "#ef4444"
+          },
+          {
+            "label": "High Tide (Dry · Ocean)",
+            "color": "#0ea5e9"
           }
         ]
       },
