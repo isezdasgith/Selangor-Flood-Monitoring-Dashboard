@@ -42,14 +42,14 @@
   margin-top: .45rem;
 }
 .selangor-jps-panel .jps-health-filter button {
-  padding: .24rem .45rem;
+  padding: 3px 6px;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  background: #1b2c3d;
+  background: #182738;
   border: 1px solid #3f5870;
-  color: #cbd5e1;
+  color: #e2ecf7;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .selangor-jps-panel .jps-health-filter button:hover {

@@ -42,41 +42,80 @@
     const style = document.createElement('style');
     style.id = 'selangor-dashboard-scale';
     style.textContent = `
+      /* Crisp Windows ClearType / subpixel font rendering across all Selangor UI panels & dock */
+      html body .selangor-jps-panel,
+      html body .selangor-jps-panel *,
+      html body #selangor-main-dock,
+      html body #selangor-main-dock *,
+      html body #selangor-reports-card,
+      html body #selangor-reports-card *,
+      html body #selangor-storm-watch-card,
+      html body #selangor-storm-watch-card *,
+      html body #selangor-storm-watch-bar,
+      html body #selangor-storm-watch-bar *,
+      html body #selangor-replay-card,
+      html body #selangor-replay-card *,
+      html body #selangor-replay-bar,
+      html body #selangor-replay-bar *,
+      html body #selangor-live-runoff-card,
+      html body #selangor-live-runoff-card *,
+      html body #selangor-road-impact-card,
+      html body #selangor-road-impact-card *,
+      html body #selangor-hotspots-card,
+      html body #selangor-hotspots-card *,
+      html body #selangor-rain-sim-card,
+      html body #selangor-rain-sim-card *,
+      html body #selangor-accuracy-card,
+      html body #selangor-accuracy-card *,
+      html body #selangor-flood-outlook-bar,
+      html body #selangor-flood-outlook-bar *,
+      html body #selangor-dem-legend,
+      html body #selangor-dem-legend *,
+      html body #selangor-hermes,
+      html body #selangor-hermes * {
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        -webkit-font-smoothing: subpixel-antialiased !important;
+        -moz-osx-font-smoothing: auto !important;
+        text-rendering: auto !important;
+      }
       @media (min-width: 900px) {
         html { font-size: 80%; }
         html body .selangor-jps-panel {
           width: min(21rem, calc(100vw - 2rem)) !important;
-          padding: .62rem !important;
-          font-size: 10.8px !important;
-          line-height: 1.38 !important;
+          padding: 10px !important;
+          font-size: 11px !important;
+          line-height: 1.4 !important;
+          color: #f1f5f9 !important;
         }
-        html body .selangor-jps-panel .jps-header strong { font-size: 12.5px !important; }
+        html body .selangor-jps-panel .jps-header strong { font-size: 13px !important; font-weight: 700 !important; color: #f8fafc !important; }
         html body .selangor-jps-panel button,
         html body .selangor-jps-panel input,
         html body .selangor-jps-panel select {
-          padding: .2rem .38rem !important;
-          font-size: 10.5px !important;
+          padding: 3px 6px !important;
+          font-size: 11px !important;
+          font-weight: 500 !important;
+          color: #f1f5f9 !important;
         }
-        html body .selangor-jps-panel .jps-layer-buttons { gap: .32rem !important; margin: .45rem 0 .1rem !important; }
-        html body .selangor-jps-panel .jps-forecast-toggle { padding: .35rem 0 .45rem !important; font-size: 10.8px !important; }
-        html body .selangor-jps-panel .jps-forecast-toggle input { width: .85rem !important; height: .85rem !important; }
+        html body .selangor-jps-panel .jps-layer-buttons { gap: 5px !important; margin: 7px 0 2px !important; }
+        html body .selangor-jps-panel .jps-forecast-toggle { padding: 6px 0 7px !important; font-size: 11px !important; }
+        html body .selangor-jps-panel .jps-forecast-toggle input { width: 14px !important; height: 14px !important; }
         html body .selangor-jps-panel .jps-status,
         html body .selangor-jps-panel .jps-detail,
         html body .selangor-jps-panel .jps-errors,
         html body .selangor-jps-panel .jps-view-status,
         html body .selangor-jps-panel .jps-station summary span,
-        html body .selangor-jps-panel .jps-news-controls { font-size: 10px !important; }
-        html body .selangor-jps-panel .jps-rain-legend { font-size: 9.5px !important; }
+        html body .selangor-jps-panel .jps-news-controls { font-size: 11px !important; }
+        html body .selangor-jps-panel .jps-rain-legend { font-size: 10px !important; color: #e2ecf7 !important; }
         html body .selangor-jps-panel .jps-list { max-height: min(34vh, 17rem) !important; }
-        html body .selangor-jps-panel .jps-station { padding: .35rem .1rem !important; }
-        html body .selangor-jps-panel .jps-links { margin-top: .45rem !important; }
+        html body .selangor-jps-panel .jps-station { padding: 6px 2px !important; }
+        html body .selangor-jps-panel .jps-links { margin-top: 7px !important; }
         html body .selangor-rainfall-control {
           width: min(20rem, calc(100vw - 2rem)) !important;
-          padding: .6rem !important;
-          font-size: 10.8px !important;
+          padding: 10px !important;
+          font-size: 11px !important;
         }
         html body #selangor-hermes { font-size: 12px !important; }
-        html body #selangor-hermes button { padding: .32rem .58rem !important; }
+        html body #selangor-hermes button { padding: 5px 9px !important; }
         html body #selangor-hermes .hermes-viz-btn { font-size: 11px !important; }
       }
 
@@ -102,27 +141,27 @@
         color: #94a3b8 !important;
       }
 
-      /* Unified centered glassmorphic bottom action dock */
+      /* Unified centered crisp bottom action dock (pixel-snapped, zero half-pixel transform blur) */
       #selangor-main-dock {
         position: fixed;
-        left: 50%;
+        left: 0;
+        right: 0;
+        margin-inline: auto;
+        width: fit-content;
         bottom: max(2.15rem, env(safe-area-inset-bottom));
-        transform: translateX(-50%);
+        transform: none;
         z-index: 998;
-        display: inline-flex;
+        display: flex;
         align-items: center;
         gap: 5px;
         padding: 4px 6px;
         border-radius: 11px;
-        border: 1px solid rgba(100, 116, 139, 0.36);
-        background: rgba(11, 18, 29, 0.90);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
+        border: 1px solid rgba(100, 116, 139, 0.42);
+        background: #0d1626;
         box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55);
         max-width: calc(100vw - 24px);
         overflow-x: auto;
         scrollbar-width: none;
-        transition: left 180ms ease;
       }
       #selangor-main-dock::-webkit-scrollbar { display: none; }
       #selangor-main-dock:empty { display: none; }
@@ -156,7 +195,7 @@
         height: 28px !important;
         padding: 0 9px !important;
         border-radius: 7px !important;
-        font: 600 11.2px/1 system-ui, -apple-system, sans-serif !important;
+        font: 600 12px/1 "Segoe UI", system-ui, -apple-system, sans-serif !important;
         display: inline-flex !important;
         align-items: center !important;
         gap: 5px !important;
@@ -170,9 +209,9 @@
           max-width: calc(100vw - 16px);
         }
         #selangor-main-dock button {
-          height: 25px !important;
-          padding: 0 5.5px !important;
-          font-size: 10px !important;
+          height: 26px !important;
+          padding: 0 6px !important;
+          font-size: 11px !important;
           gap: 3px !important;
         }
         #selangor-main-dock .dock-sep {
@@ -583,7 +622,6 @@
       }
 
       // Ask Hermes & Reports & News open cleanly above the dock and to the left of JPS station monitoring.
-      dock.style.left = '50%';
       reportsCard.__syncRightPos?.();
     };
 
