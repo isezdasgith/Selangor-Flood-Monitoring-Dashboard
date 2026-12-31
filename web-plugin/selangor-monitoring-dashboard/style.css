@@ -35,6 +35,43 @@
 .selangor-jps-panel .jps-forecast-toggle { display: flex; gap: .5rem; align-items: center; padding: .48rem 0 .65rem; cursor: pointer; }
 .selangor-jps-panel .jps-forecast-toggle input { width: 1rem; height: 1rem; margin: 0; accent-color: #24b9ef; }
 .selangor-jps-panel .jps-filters select { color-scheme: dark; color: #f2f7ff; }
+.selangor-jps-panel .jps-health-filter {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: .3rem;
+  margin-top: .45rem;
+}
+.selangor-jps-panel .jps-health-filter button {
+  padding: .24rem .45rem;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  background: #1b2c3d;
+  border: 1px solid #3f5870;
+  color: #cbd5e1;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.selangor-jps-panel .jps-health-filter button:hover {
+  background: #243a50;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+.selangor-jps-panel .jps-health-filter button[data-health="all"][aria-pressed="true"] {
+  background: #1d4ed8;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+.selangor-jps-panel .jps-health-filter button[data-health="active"][aria-pressed="true"] {
+  background: #0f766e;
+  border-color: #2dd4bf;
+  color: #ffffff;
+}
+.selangor-jps-panel .jps-health-filter button[data-health="stale"][aria-pressed="true"] {
+  background: #475569;
+  border-color: #94a3b8;
+  color: #ffffff;
+}
 .selangor-jps-panel .jps-rain-controls { margin-top: .5rem; }
 .selangor-jps-panel .jps-rain-legend {
   display: grid; grid-template-columns: 1fr 1fr; gap: .2rem .6rem;

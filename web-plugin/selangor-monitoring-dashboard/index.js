@@ -363,6 +363,7 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
   const refreshed = new Map();
   const failedFeeds = new Set();
   let activeTab = "rain";
+  let sensorFilter = "all"; // "all" | "active" | "stale"
   let count = 35;
   let controller;
   let timer;
@@ -400,6 +401,19 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
   for (const [key, text] of Object.entries(tabs)) mode.append(element("option", {value: key}, text));
   mode.value = activeTab;
   const detail = element("p", {class: "jps-detail"});
+  const healthFilterBar = element("div", {class: "jps-health-filter", role: "group", "aria-label": "Filter sensors by status"});
+  const healthBtns = {};
+  for (const [val, lbl] of [["all", "All"], ["active", "Active"], ["stale", "Stale / Offline"]]) {
+    const b = element("button", {type: "button", "data-health": val, "aria-pressed": String(val === sensorFilter)}, lbl);
+    b.addEventListener("click", () => {
+      if (sensorFilter === val) return;
+      sensorFilter = val;
+      count = 35;
+      updateLayers();
+    });
+    healthBtns[val] = b;
+    healthFilterBar.append(b);
+  }
   const rainControls = element("div", {class: "jps-rain-controls"});
   const rainMetric = element("select", {"aria-label": "Colour rain gauges by"});
   for (const [key, {label}] of Object.entries(RAIN_GAUGE_MODES)) rainMetric.append(element("option", {value: key}, label));
@@ -416,7 +430,7 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
     element("a", {href: "https://publicinfobanjir.water.gov.my/ramalan/amaran-banjir/", target: "_blank", rel: "noopener noreferrer"}, "Official flood warnings"),
   );
   filters.append(district, mode);
-  observationsPanel.append(status, errors, filters, rainControls, search, viewStatus, detail, list, more, sources);
+  observationsPanel.append(status, errors, filters, healthFilterBar, rainControls, search, viewStatus, detail, list, more, sources);
   body.append(layerButtons);
   if (forecastToggle) body.append(forecastToggle);
   if (overlays.hasNews) body.append(overlays.newsBar);
@@ -441,11 +455,43 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
   root.append(header, body);
   if (window.innerWidth < 700) { body.hidden = true; collapse.textContent = "Show"; collapse.setAttribute("aria-expanded", "false"); }
 
+  function isRowActive(key, row, now) {
+    if (key === "rain") return rainGaugeValue(row, rainMetric.value, now) !== null;
+    if (key === "water") return Boolean(row.current && row.values.water !== null);
+    return Boolean(row.current);
+  }
+
+  function matchesHealthFilter(key, row, now) {
+    if (sensorFilter === "all") return true;
+    const active = isRowActive(key, row, now);
+    return sensorFilter === "active" ? active : !active;
+  }
+
+  function updateHealthCounts(now) {
+    const showBar = activeTab !== "cameras";
+    healthFilterBar.hidden = !showBar;
+    if (!showBar) return;
+    const base = (model[activeTab] ?? []).filter(row => !district.value || row.district === district.value);
+    let activeCnt = 0;
+    for (const row of base) {
+      if (isRowActive(activeTab, row, now)) activeCnt += 1;
+    }
+    const staleCnt = base.length - activeCnt;
+    healthBtns.all.textContent = `All (${base.length})`;
+    healthBtns.active.textContent = `Active (${activeCnt})`;
+    healthBtns.stale.textContent = `Stale / Offline (${staleCnt})`;
+    for (const [val, btn] of Object.entries(healthBtns)) {
+      btn.setAttribute("aria-pressed", String(sensorFilter === val));
+    }
+  }
+
   function redraw() {
     status.textContent = latestStatus;
     list.replaceChildren();
     viewStatus.hidden = activeTab === "cameras";
     rainControls.hidden = activeTab !== "rain";
+    const now = Date.now();
+    updateHealthCounts(now);
     const isTerritory = TERRITORY_NAMES.includes(district.value);
     portal.href = isTerritory ? "https://publicinfobanjir.water.gov.my/real-time-status/" : GOV + (activeTab === "water" ? "/water-level-data.html?lang=en" : "/");
     if (activeTab === "cameras") {
@@ -471,20 +517,21 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
     }
     const query = search.value.trim().toLowerCase();
     const rows = model[activeTab].filter(row => (!district.value || row.district === district.value) &&
+      matchesHealthFilter(activeTab, row, now) &&
       (!query || (row.name + " " + row.code).toLowerCase().includes(query)));
     const pins = rows.filter(row => row.XY).length;
-    detail.textContent = `${rows.length} records · ${pins} with map locations`;
+    const filterTag = sensorFilter === "active" ? "active only · " : sensorFilter === "stale" ? "stale/offline only · " : "";
+    detail.textContent = `${filterTag}${rows.length} records · ${pins} with map locations`;
     if (activeTab === "rain") {
-      const now = Date.now();
       const amount = row => rainGaugeValue(row, rainMetric.value, now);
       const recent = rows.filter(row => amount(row) !== null).length;
-      detail.textContent += ` · ${recent} with usable readings in the last 90 min`;
+      if (sensorFilter === "all") detail.textContent += ` · ${recent} with usable readings in the last 90 min`;
       rows.sort((a, b) => (amount(b) ?? -1) - (amount(a) ?? -1));
       if (district.value === "Putrajaya") detail.textContent += " · JPS lists these gauges at nearby sites.";
     }
     if (activeTab === "water") {
       const recent = rows.filter(row => row.current && row.values.water !== null).length;
-      detail.textContent += ` · ${recent} with readings in the last 90 min`;
+      if (sensorFilter === "all") detail.textContent += ` · ${recent} with readings in the last 90 min`;
       rows.sort((a, b) => (WATER_PRIORITY[a.props.Status] ?? 4) - (WATER_PRIORITY[b.props.Status] ?? 4)
         || (b.time ?? 0) - (a.time ?? 0));
     }
@@ -532,9 +579,9 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
     const now = Date.now();
     const observations = territories ? {...data, rain: [...data.rain, ...territories.rain], water: [...data.water, ...territories.water]} : data;
     model = makeModel(observations, known, now, stationLocations);
-    const filter = rows => rows.filter(row => !district.value || row.district === district.value);
     for (const key of Object.keys(FEEDS)) {
-      app.updateGeoJsonLayer?.(LAYERS[key], features(filter(model[key]), key === "rain" ? rainMetric.value : undefined, now));
+      const filtered = model[key].filter(row => (!district.value || row.district === district.value) && matchesHealthFilter(key, row, now));
+      app.updateGeoJsonLayer?.(LAYERS[key], features(filtered, key === "rain" ? rainMetric.value : undefined, now));
     }
     redraw();
   }
@@ -868,6 +915,10 @@ function makeControl(app, initial, forecastToggle, trafficToggle, includeTerrito
     const targetDistrict = resolveDistrictValue(spec.district);
     if (body.hidden) collapse.click();
     search.value = "";
+    if (sensorFilter !== "all") {
+      sensorFilter = "all";
+      updateLayers();
+    }
 
     if (spec.type === "top_rain") {
       setLayerToggleByName("JPS layers", true);
