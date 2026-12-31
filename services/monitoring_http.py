@@ -32,6 +32,7 @@ LOCAL_NEWS_MAP = {'/flood-news.geojson': 0, '/flood-news-areas.geojson': 1}
 SOCIAL_MAP = {'/map/x-flood.geojson': 0, '/map/x-flood-areas.geojson': 1}
 LOCAL_SOCIAL_MAP = {'/x-flood.geojson': 0, '/x-flood-areas.geojson': 1}
 POTHOLE_REPORT_PATH = '/full/potholes/report'
+SAT_AI_TRIAGE_PATH = '/full/api/sat-change/ai-triage'
 MAX_POTHOLE_BODY_BYTES = 6 * 1024 * 1024
 MAP_PATHS = {f'/map/{feed}.geojson': feed for feed in JPS_LAYERS.values()}
 WEB_DASHBOARD = Path(__file__).with_name('public_dashboard.html')
@@ -46,6 +47,7 @@ LIVE_RUNOFF_SCRIPT = Path(__file__).with_name('live_runoff_ui.js')
 ROAD_IMPACT_SCRIPT = Path(__file__).with_name('road_impact_ui.js')
 FLOOD_HOTSPOTS_SCRIPT = Path(__file__).with_name('flood_hotspots_ui.js')
 STORM_REPLAY_SCRIPT = Path(__file__).with_name('storm_replay_ui.js')
+SAT_CHANGE_SCRIPT = Path(__file__).with_name('satellite_change_ui.js')
 DEM_OVERLAY_PNG = Path(__file__).with_name('selangor_dem_overlay.png')
 DASHBOARD_STARTUP = Path(__file__).with_name('dashboard_startup.js')
 FORECAST_MAP = {
@@ -59,7 +61,7 @@ LOCAL_FORECAST_MAP = {
 DASHBOARD_QUERY_PATHS = {'/api/district-overview', '/api/threshold-history', '/api/compare-stations',
                          '/api/flood-reports/place', '/api/station-map-action',
                          '/api/rain-ranking', '/api/water-alerts', '/api/threshold-ranking',
-                         '/api/map-visualize', '/api/flood-forecast', '/api/forecast-accuracy', '/api/storm-watch', '/api/road-impact', '/api/flood-hotspots'}
+                         '/api/map-visualize', '/api/flood-forecast', '/api/forecast-accuracy', '/api/storm-watch', '/api/road-impact', '/api/flood-hotspots', '/api/sat-change'}
 LOCAL_QUERY_PATHS = DASHBOARD_QUERY_PATHS | {'/api/jps-history', '/api/jps-stations', '/api/jps-water-ranking',
                                              '/api/flood-reports', '/api/x-flood-reports', '/api/pothole-reports'}
 DEFAULT_WEB_DIST = WEB_DASHBOARD.resolve().parents[3] / 'GeoLibre-Web-Source' / 'apps' / 'geolibre-desktop' / 'dist'
@@ -122,7 +124,7 @@ class DashboardServer(ThreadingHTTPServer):
     # GeoLibre preloads dozens of modules together on a cold browser visit.
     request_queue_size = 128
 
-    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None, flood_hotspots=None, storm_replay=None):
+    def __init__(self, port, store, collector, jps_map, public_base=None, x_collector=None, pothole_collector=None, flood_forecaster=None, storm_watch=None, road_impact=None, flood_hotspots=None, storm_replay=None, sat_change=None):
         self.store = store
         self.collector = collector
         self.x_collector = x_collector
@@ -132,6 +134,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.road_impact = road_impact
         self.flood_hotspots = flood_hotspots
         self.storm_replay = storm_replay
+        self.sat_change = sat_change
         self.jps_map = jps_map
         self.public_base = public_base
         self.project = hosted_project(public_base) if public_base else None
@@ -218,6 +221,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if self.server.public_base and self.path == POTHOLE_REPORT_PATH:
             self.post_pothole_report()
+            return
+        if self.server.public_base and self.path == SAT_AI_TRIAGE_PATH:
+            self.post_sat_ai_triage()
             return
         if self.server.public_base or self.path != '/refresh' or not self.is_local():
             self.send(404, 'Page not found.')
@@ -545,6 +551,114 @@ class DashboardHandler(BaseHTTPRequestHandler):
         end_iso = params.get('end', [''])[0].strip() or None
         self.json(sr.build_replay(mode=mode, start_iso=start_iso, end_iso=end_iso, storm_id=storm_id), compress=True)
 
+    def sat_change_zones_query(self):
+        sc = getattr(self.server, 'sat_change', None)
+        if sc is None:
+            self.json({'ready': False, 'error': 'Satellite Change service unavailable.'}, status=503)
+            return
+        self.json({'ready': True, 'zones': sc.list_zones()})
+
+    def sat_change_scan_query(self, query, *, compact=False):
+        sc = getattr(self.server, 'sat_change', None)
+        if sc is None:
+            self.json({'ready': False, 'error': 'Satellite Change service unavailable.'}, status=503)
+            return
+        params = parse_qs(query, max_num_fields=8)
+        zone = params.get('zone', [''])[0].strip() or None
+        raw_bbox = params.get('bbox', [''])[0].strip()
+        bbox = None
+        if raw_bbox:
+            parts = [p.strip() for p in raw_bbox.split(',')]
+            if len(parts) != 4:
+                self.json({'error': 'Provide bbox as west,south,east,north.'}, status=400)
+                return
+            bbox = [float(x) for x in parts]
+        try:
+            months = int(params.get('months', ['6'])[0])
+        except ValueError:
+            months = 6
+        force = params.get('refresh', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+        run_ai = params.get('ai', ['0'])[0].strip().lower() in ('1', 'true', 'yes')
+        if compact:
+            self.json(sc.api_summary(zone_id=zone, months=months, run_ai=run_ai), compress=True)
+        else:
+            self.json(sc.scan(zone_id=zone, bbox=bbox, months=months, force=force), compress=True)
+
+    def post_sat_ai_triage(self):
+        sc = getattr(self.server, 'sat_change', None)
+        if sc is None:
+            self.json({'ready': False, 'error': 'Satellite Change service unavailable.'}, status=503)
+            return
+        if self.headers.get('Origin') != self.full_web_origin():
+            self.json({'error': 'Run AI triage from the dashboard.'}, status=403)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            raw = self.rfile.read(min(length, 4096)) if length > 0 else b'{}'
+            body = json.loads(raw.decode('utf-8') or '{}')
+            key = str(body.get('key') or '').strip()
+            force = bool(body.get('force'))
+            if not key or not re.fullmatch(r'[a-f0-9]{10,20}', key):
+                self.json({'error': 'Provide a valid scan key.'}, status=400)
+                return
+            self.json(sc.ai_triage(key, force=force), compress=True)
+        except ValueError:
+            self.json({'error': 'Invalid JSON payload.'}, status=400)
+        except Exception:
+            self.json({'error': 'AI suspect triage failed temporarily.'}, status=503)
+
+    def send_sat_change_overlay(self, query):
+        sc = getattr(self.server, 'sat_change', None)
+        if sc is None:
+            self.send(503, 'Satellite Change service unavailable.')
+            return
+        params = parse_qs(query, max_num_fields=6)
+        key = params.get('key', [''])[0].strip()
+        mode = params.get('mode', ['all'])[0].strip().lower()
+        data = sc.get_overlay_png(key, mode=mode)
+        if not data:
+            self.send(404, 'Satellite change overlay not found.')
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def send_sat_change_chip(self, query):
+        sc = getattr(self.server, 'sat_change', None)
+        if sc is None:
+            self.send(503, 'Satellite Change service unavailable.')
+            return
+        params = parse_qs(query, max_num_fields=8)
+        col = params.get('col', [''])[0].strip()
+        item = params.get('item', [''])[0].strip()
+        bbox = params.get('bbox', [''])[0].strip()
+        kind = params.get('kind', ['visual'])[0].strip()
+        try:
+            data = sc.get_chip_png(col, item, bbox, kind=kind)
+        except ValueError as err:
+            self.send(400, str(err))
+            return
+        except Exception:
+            self.send(502, 'Could not fetch satellite chip image.')
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
     def live_rain_runoff_query(self, query):
         forecaster = getattr(self.server, 'flood_forecaster', None)
         if forecaster is None:
@@ -738,6 +852,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send(200, FLOOD_HOTSPOTS_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/storm-replay.js' and STORM_REPLAY_SCRIPT.is_file():
             self.send(200, STORM_REPLAY_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
+        elif resource == '/sat-change.js' and SAT_CHANGE_SCRIPT.is_file():
+            self.send(200, SAT_CHANGE_SCRIPT.read_text(encoding='utf-8'), 'text/javascript; charset=utf-8', compress=True)
         elif resource == '/selangor-dem.png' and DEM_OVERLAY_PNG.is_file():
             self.send_dem_png()
         elif resource == '/api/flood-hotspots/overlay.png':
@@ -750,6 +866,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.storm_replay_catalog_query(query)
         elif resource == '/api/storm-replay/frames':
             self.storm_replay_frames_query(query)
+        elif resource == '/api/sat-change/zones':
+            self.sat_change_zones_query()
+        elif resource == '/api/sat-change/scan':
+            self.sat_change_scan_query(query, compact=False)
+        elif resource == '/api/sat-change/overlay.png':
+            self.send_sat_change_overlay(query)
+        elif resource == '/api/sat-change/chip.png':
+            self.send_sat_change_chip(query)
         elif resource == '/api/elevation':
             self.elevation_query(query)
         elif resource == '/api/simulate-rain':
@@ -814,6 +938,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.storm_replay_catalog_query(query)
         elif path == '/api/storm-replay/frames':
             self.storm_replay_frames_query(query)
+        elif path == '/api/sat-change/zones':
+            self.sat_change_zones_query()
+        elif path == '/api/sat-change/scan':
+            self.sat_change_scan_query(query, compact=False)
+        elif path == '/api/sat-change/overlay.png':
+            self.send_sat_change_overlay(query)
+        elif path == '/api/sat-change/chip.png':
+            self.send_sat_change_chip(query)
         elif path == '/api/forecast-accuracy':
             self.forecast_accuracy_query()
         elif path == '/map/potholes.geojson':
@@ -834,6 +966,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status['x_flood'] = self.server.x_collector.snapshot()
             if self.server.pothole_collector is not None:
                 status['potholes'] = self.server.pothole_collector.snapshot()
+            if getattr(self.server, 'sat_change', None) is not None:
+                status['satellite_change'] = self.server.sat_change.snapshot()
             self.json(status)
         elif path in FEEDS.values():
             self.saved_feed(path.rsplit('/', 1)[1])
@@ -1013,6 +1147,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.road_impact_query(query, compact=True)
         elif path == '/api/flood-hotspots':
             self.flood_hotspots_summary_query(query)
+        elif path == '/api/sat-change':
+            self.sat_change_scan_query(query, compact=True)
         elif path == '/api/map-visualize':
             mode = args.get('mode', [''])[0].strip().lower()
             raw_district = args.get('district', [''])[0].strip()

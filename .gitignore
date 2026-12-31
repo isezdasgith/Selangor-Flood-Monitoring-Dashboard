@@ -20,6 +20,7 @@ services/storm_watch_wn3_cache.json
 services/storm_watch_wn3_cache.json.tmp
 services/port_klang_tide_cache.json
 services/selangor_hotspots_terrain.npz
+services/satellite_change_cache.json
 
 # OS & editor files
 .DS_Store

@@ -206,19 +206,22 @@ SECTION 6: WHAT GETS SAVED & SERVED
     original Chinese headline (Gemini Stage-2 piggyback + free MyMemory fallback).
   - All report toggles, "Include archived history (>7d / >14d)", and Report
     Pothole live inside the Reports & News bottom-dock card.
-* Forecasting, Terrain & Replay Layers (10-button bottom dock):
+* Forecasting, Terrain, Satellite & Replay Layers (11-button bottom dock):
   - Flood Forecast (1-6h): Tide-aware split Tidal/Inland ML v2 nowcast with
     Port Klang tide integration, 6-basin river wave routing, Storm Watch rain
-    coupling, 7-day stuck-sensor QC, and live Accuracy & Tide scorecard.
+    coupling, 7-day stuck-sensor QC, dry coastal high-tide badges, and live
+    Accuracy & Tide scorecard.
   - Storm Watch (AI): 48h Combined 115-member ensemble (Google WeatherNext 3 +
     ECMWF AIFS ENS) with BMA mixture quantiles, location-aware Model Agreement,
     individual model views, METMalaysia warnings, and +/- timeline step controls.
   - Storm Replay: Past-Storm "Time Machine" replaying recorded PostGIS storms
     (newest-first), 24h, 72h, and 7d windows with Rain, River, and News/X layers.
   - Live Rain Runoff, Simulate Rain, Road Exposure (OSM highways, hospitals,
-    Bomba, PPS), 3D Elevation DEM (30m Copernicus GLO-30), and Flood Hotspots
-    (HAND + TWI + PostGIS flood history with Combined / Terrain / History modes).
-* Ask Hermes AI Assistant (19 read-only MCP tools):
+    Bomba, PPS), 3D Elevation DEM (30m Copernicus GLO-30), Flood Hotspots
+    (HAND + TWI + PostGIS flood history with Combined / Terrain / History modes),
+    and Sat Waste Scan (free Sentinel-2 10m optical + Sentinel-1 10m SAR radar
+    change detection with Before/After Swipe Slider and Gemini Vision AI filter).
+* Ask Hermes AI Assistant (20 read-only MCP tools):
   - Runs locally on 127.0.0.1:8643 using an isolated profile under
     %LOCALAPPDATA%\SelangorDashboard\Hermes with clickable Show/Visualize on
     map buttons. Visitors share 2 concurrent requests and up to 12 questions/min.

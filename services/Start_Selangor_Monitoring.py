@@ -15,6 +15,7 @@ from flood_hotspots import FloodHotspotsService
 from road_impact import RoadImpactService
 from storm_replay import StormReplayService
 from storm_watch import StormWatchService
+from satellite_change import SatelliteChangeService
 from hosted_map import JpsMap
 from monitoring_http import DashboardServer, LOCAL_PORT, PUBLIC_PORT, collect_jps
 from monitoring_store import MonitoringStore
@@ -60,16 +61,19 @@ def main():
             road_impact = RoadImpactService()
             flood_hotspots = FloodHotspotsService(store=store)
             storm_replay = StormReplayService(store=store)
+            sat_change = SatelliteChangeService(flood_hotspots=flood_hotspots)
             renderer = JpsMap(store)
             local = resources.enter_context(DashboardServer(
                 LOCAL_PORT, store, collector, renderer, x_collector=x_collector,
                 pothole_collector=pothole_collector, flood_forecaster=forecaster, storm_watch=storm_watch,
                 road_impact=road_impact, flood_hotspots=flood_hotspots, storm_replay=storm_replay,
+                sat_change=sat_change,
             ))
             viewer = resources.enter_context(DashboardServer(
                 PUBLIC_PORT, store, collector, renderer, base, x_collector=x_collector,
                 pothole_collector=pothole_collector, flood_forecaster=forecaster, storm_watch=storm_watch,
                 road_impact=road_impact, flood_hotspots=flood_hotspots, storm_replay=storm_replay,
+                sat_change=sat_change,
             ))
             workers = [Thread(target=collect_jps, args=(store, stop), daemon=True),
                        Thread(target=collector.run, args=(stop,), daemon=True),
@@ -93,6 +97,7 @@ def main():
                 hs = flood_hotspots.history_stats
                 print(f"Flood Hotspots (HAND + TWI + PostGIS): Ready ({hs['jps_stations']} JPS alert stations, {hs['news_reports']} flood news reports).", flush=True)
             print('Storm Replay (Time Machine): Ready (replays archived PostGIS JPS rain, rivers, news & X reports).', flush=True)
+            print('Satellite Change Detection (Sentinel-2 Optical + Sentinel-1 SAR): Ready (11 Selangor/KL scan zones + custom map scan).', flush=True)
             Thread(target=storm_watch.refresh_now, name='storm-watch-startup', daemon=True).start()
             if not renderer.node:
                 print("Node.js is required for the web viewer's JPS layers. Local GeoLibre can still use the saved feeds.", flush=True)

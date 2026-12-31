@@ -15,6 +15,7 @@ const toolNames = [
   'show_jps_station_on_map', 'social_flood_reports',
   'rainfall_ranking', 'water_alerts_overview', 'threshold_exceedance_ranking', 'visualize_on_map',
   'pothole_reports', 'flood_risk_forecast', 'storm_watch_48h', 'road_flood_impact', 'flood_hotspots',
+  'satellite_change_scan',
 ];
 
 async function records(endpoint, filters) {
@@ -166,6 +167,17 @@ async function serveTools() {
       district: district.optional(),
     }),
   }, (filters) => records('/api/flood-hotspots', filters));
+  server.registerTool('satellite_change_scan', {
+    description: 'Run or read Copernicus Sentinel-2 L2A (10m optical NDVI + BSI, ESA cloud-masked) + Sentinel-1 RTC (10m SAR radar VV/VH dB, cloud-piercing) satellite change detection over a Selangor/KL corridor (zones: klang_port, rawang_kundang, sepang_dengkil, kuala_langat, shah_alam_subang, kajang_semenyih, sg_buloh_selayang, cheras_ampang, puchong_cyberjaya, kuala_selangor, hulu_selangor) over 3, 6, or 12 months. Set ai: true to run Gemini Vision AI triage on the real Before/After satellite images to filter out construction grids, farms, and clouds and surface only the Top Suspects for illegal dumping.',
+    inputSchema: z.object({
+      zone: z.enum(['klang_port', 'rawang_kundang', 'sepang_dengkil', 'kuala_langat', 'shah_alam_subang', 'kajang_semenyih', 'sg_buloh_selayang', 'cheras_ampang', 'puchong_cyberjaya', 'kuala_selangor', 'hulu_selangor']).optional(),
+      months: z.number().int().refine((v) => [3, 6, 12].includes(v), { message: 'Choose 3, 6, or 12 months.' }).optional(),
+      ai: z.boolean().optional(),
+    }),
+  }, ({ ai, ...filters }) => records('/api/sat-change', {
+    ...filters,
+    ...(ai !== undefined ? { ai: ai ? '1' : '0' } : {}),
+  }));
   server.registerTool('pothole_reports', {
     description: 'Read saved Selangor, Kuala Lumpur, and Putrajaya pothole reports from community photo uploads (with AI verification & severity when available), online news RSS articles (source_kind "news"), and unverified X social posts, including older archived (>14d) historical potholes. Optionally filter by district, road/place name, severity (Minor, Moderate, Severe, Unverified), source_kind (community, x_social, or news), or ISO publication time with +08:00. Always distinguish AI-verified community uploads, online news articles, and unverified social posts. Returns a map_action token that you can copy verbatim onto its own line to give the visitor a Visualize on map button that plots ALL matching potholes (including historical >14d reports).',
     inputSchema: z.object({

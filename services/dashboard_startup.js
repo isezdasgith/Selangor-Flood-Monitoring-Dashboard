@@ -63,6 +63,10 @@
       html body #selangor-road-impact-card *,
       html body #selangor-hotspots-card,
       html body #selangor-hotspots-card *,
+      html body #selangor-satchange-card,
+      html body #selangor-satchange-card *,
+      html body #selangor-satchange-popup,
+      html body #selangor-satchange-popup *,
       html body #selangor-rain-sim-card,
       html body #selangor-rain-sim-card *,
       html body #selangor-accuracy-card,
@@ -106,7 +110,7 @@
         html body .selangor-jps-panel .jps-station summary span,
         html body .selangor-jps-panel .jps-news-controls { font-size: 11px !important; }
         html body .selangor-jps-panel .jps-rain-legend { font-size: 10px !important; color: #e2ecf7 !important; }
-        html body .selangor-jps-panel .jps-list { max-height: min(34vh, 17rem) !important; }
+        html body .selangor-jps-panel .jps-list { max-height: min(30vh, 15.2rem) !important; }
         html body .selangor-jps-panel .jps-station { padding: 6px 2px !important; }
         html body .selangor-jps-panel .jps-links { margin-top: 7px !important; }
         html body .selangor-rainfall-control {
@@ -202,6 +206,17 @@
         white-space: nowrap !important;
         box-sizing: border-box !important;
       }
+      @media (max-width: 1320px) {
+        #selangor-main-dock {
+          gap: 4px;
+          padding: 4px 5px;
+        }
+        #selangor-main-dock button {
+          padding: 0 7px !important;
+          font-size: 11px !important;
+          gap: 4px !important;
+        }
+      }
       @media (max-width: 1180px) {
         #selangor-main-dock {
           gap: 3px;
@@ -210,8 +225,8 @@
         }
         #selangor-main-dock button {
           height: 26px !important;
-          padding: 0 6px !important;
-          font-size: 11px !important;
+          padding: 0 5px !important;
+          font-size: 10.5px !important;
           gap: 3px !important;
         }
         #selangor-main-dock .dock-sep {
@@ -571,13 +586,14 @@
       const simBtn = document.getElementById('selangor-sim-rain-front-btn') || document.getElementById('selangor-sim-rain-btn');
       const roadBtn = document.getElementById('selangor-road-impact-btn');
       const hotspotsBtn = document.getElementById('selangor-hotspots-btn');
+      const satChangeBtn = document.getElementById('selangor-satchange-btn');
       const rainDock = document.getElementById('selangor-rain-tools-dock');
       const dem = document.getElementById('selangor-dem-ui');
       const hermesBtn = document.querySelector('[data-hermes-open]');
       if (hermesBtn && !hermesBtn.id) hermesBtn.id = 'selangor-hermes-open-btn';
 
       // Group 1: Flood Forecast + Storm Watch + Storm Replay + Live Rain Runoff + Simulate Rain
-      // Group 2: Road Exposure + 3D Elevation DEM + Flood Hotspots
+      // Group 2: Road Exposure + 3D Elevation DEM + Flood Hotspots + Sat Waste Scan
       // Group 3: Reports & News (holds Flood news, Social Media News, Potholes, Archive & Report Pothole) + Ask Hermes
       const desired = [];
       if (ffBtn) desired.push(ffBtn);
@@ -590,6 +606,7 @@
       if (roadBtn) g2.push(roadBtn);
       if (dem) g2.push(dem);
       if (hotspotsBtn) g2.push(hotspotsBtn);
+      if (satChangeBtn) g2.push(satChangeBtn);
       const g3 = [];
       if (reportsBtn) g3.push(reportsBtn);
       if (hermesBtn) g3.push(hermesBtn);
@@ -644,6 +661,8 @@
       'selangor-replay-popup',
       'selangor-dem-legend',
       'selangor-hotspots-card',
+      'selangor-satchange-card',
+      'selangor-satchange-popup',
       'selangor-reports-card',
       'selangor-pothole-backdrop',
       'selangor-pothole-pick-banner',
@@ -701,7 +720,49 @@
     inject('selangor-road-impact-script', '/full/road-impact.js');
     inject('selangor-flood-hotspots-script', '/full/flood-hotspots.js');
     inject('selangor-storm-replay-script', '/full/storm-replay.js');
+    inject('selangor-satchange-script', '/full/sat-change.js');
     mountUnifiedDock();
+
+    // Always open/reload (F5) framed on the full Selangor, KL & Putrajaya state overview
+    // (cancels immediately if the user manually pans/zooms or opens a deep-link focus URL).
+    const startUrl = new URL(window.location.href);
+    if (!startUrl.searchParams.get('focus')) {
+      let userMoved = false;
+      let appliedCount = 0;
+      const resetOverview = (map) => {
+        if (!map || userMoved) return;
+        const w = window.innerWidth || 1280;
+        const padX = w >= 1200 ? 220 : (w >= 960 ? 150 : 60);
+        try {
+          map.fitBounds([[100.80, 2.57], [101.98, 3.88]], {
+            padding: { top: 44, bottom: 76, left: padX, right: padX },
+            bearing: 0,
+            pitch: 0,
+            duration: 0,
+            maxZoom: 8.65,
+          });
+        } catch {}
+      };
+      const poll = setInterval(() => {
+        const map = window.__selangorDashboardViz?.getMap?.();
+        if (!map) return;
+        clearInterval(poll);
+        const stopOnUser = () => { userMoved = true; };
+        map.once?.('dragstart', stopOnUser);
+        map.once?.('wheel', stopOnUser);
+        map.once?.('touchstart', stopOnUser);
+        const applyOnce = () => {
+          if (userMoved || appliedCount >= 3) return;
+          appliedCount += 1;
+          resetOverview(map);
+        };
+        applyOnce();
+        map.once?.('load', () => setTimeout(applyOnce, 120));
+        setTimeout(applyOnce, 700);
+        setTimeout(applyOnce, 1600);
+      }, 200);
+      setTimeout(() => clearInterval(poll), 12000);
+    }
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', loadExtraUi, { once: true });
   else loadExtraUi();

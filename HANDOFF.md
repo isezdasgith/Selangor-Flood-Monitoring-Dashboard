@@ -1,6 +1,6 @@
 # Selangor Flood Monitoring Dashboard — Complete Technical & Project Handoff
 
-**Last updated:** 29 December 2026 (Malaysia Time, UTC+8)  
+**Last updated:** 31 December 2026 (Malaysia Time, UTC+8)  
 **GitHub repository:** `https://github.com/isezdasgith/Selangor-Flood-Monitoring-Dashboard` (branch `main`)  
 **Workspace root:** `D:\Downloads\GeoLibre`  
 **Active project directory:** `D:\Downloads\GeoLibre\Selangor_Monitoring_Combined_PostGIS\Selangor_Monitoring_Combined`
@@ -13,7 +13,7 @@
 
 The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, forecasting, and AI assistant platform built on **GeoLibre (MapLibre GL)**, **Python (`http.server` + `psycopg` + `numpy`)**, **PostgreSQL/PostGIS**, and **Ask Hermes (Node.js MCP gateway)**.
 
-### Complete Feature Inventory (as of 29 Dec 2026)
+### Complete Feature Inventory (as of 31 Dec 2026)
 
 1. **Live JPS Selangor Telemetry & PostGIS Archival**
    - Polls official JPS feeds every ~5 minutes (`water`, `rain`, `alerts`, `sirens`, `sirenStations`, `territories`) and deduplicates history in PostgreSQL/PostGIS (`selangor_monitoring.jps_records` & `feed_state`).
@@ -85,17 +85,23 @@ The **Selangor Flood Monitoring Dashboard** is a live geospatial monitoring, for
    - Auto-detects the top 12 recorded storm episodes (sorted **newest → oldest** in the dropdown) alongside **`24h`**, **`72h`**, and **`7d`** playback windows, with 30-min / hourly scrubber frames, Play/Pause, `0.5x / 1x / 2x` speed controls, clickable peak-rain SVG timeline, and Rain / River / chronological Flood News & X report layer toggles with clickable popups.
    - Automatically filters stuck river sensors (e.g. `BSBM0004`) and transparently flags PC offline gaps (`gap_before_hours`) instead of fabricating interpolated readings.
 
-10. **Unified 10-Button Dock, Dedicated `Reports & News` Card, Fullscreen Support & Responsive Polish** *(Updated 28 Dec 2026)*
-   - Automatic desktop-width mobile viewport (`<meta name="viewport" content="width=1024, viewport-fit=cover">`) in `dashboard_startup.js` and `monitoring_http.py` so mobile phones open directly in full desktop layout without tapping "Desktop site".
-   - All **10** front-page buttons live inside one centered dark-glass dock (`#selangor-main-dock`, with `@media (max-width: 1180px)` compact sizing so all 10 buttons fit cleanly without clipping down to `1024×768`), grouped cleanly with vertical dividers:
-     `[Flood Forecast] [Storm Watch (AI)] [Storm Replay] [Live Rain Runoff · N] [Simulate Rain]` | `[Road Exposure] [3D Elevation DEM] [Flood Hotspots]` | `[Reports & News · N] [Ask Hermes]`
-   - **`Reports & News` floating card (`#selangor-reports-card`):** Houses `Flood news`, `Social Media News`, `Potholes`, `Refresh news`, `Include archived history (>7d / >14d)`, and `Report Pothole` (with active layer count badge), keeping `JPS station monitoring` strictly focused on live JPS telemetry (`JPS layers`, `Cameras`, high-contrast dark `<select>` dropdowns, and station search/list).
-   - **Zero-overlap floating card alignment:** Ask Hermes (closed by default on load), `Reports & News`, and `3D Elevation DEM` dynamically clear `.selangor-jps-panel` and `#selangor-main-dock` using live bounding-box positioning.
-   - **Fullscreen overlay preservation (`fullscreenchange`):** Automatically moves the unified dock, floating timeline bars, cards (`#selangor-reports-card`, `#selangor-replay-card`, `#selangor-replay-bar`, etc.), and Ask Hermes into GeoLibre's fullscreen container when entering fullscreen (and back to `document.body` on exit).
-   - Gzip compression (`compress=True`) enabled on all heavy JSON/GeoJSON endpoints.
+10. **Satellite Change Detection — `Sat Waste Scan` (`satellite_change.py`, `satellite_change_ui.js`)** *(Built 31 Dec 2026)*
+   - 100% free, zero-API-key multi-sensor orbital change detection via Microsoft Planetary Computer (`320×320` scan grid, `3M / 6M / 12M` windows across 11 Selangor/KL corridors + custom **`Scan Map View`**):
+     - **Sentinel-2 L2A (10m Optical):** Strict ESA `SCL` clear-land mask (`4/5` only), morphological cloud (`~270 m`) & cloud-shadow (`~180 m`) dilation, and a Red (`B04`) + SWIR (`B11`) brightness anti-shadow physics gate measuring vegetation loss (`ΔNDVI`) and bare-earth/debris emergence (`ΔBSI`).
+     - **Sentinel-1 RTC (10m SAR Radar):** Same-orbit `VV/VH` backscatter change (in `dB`, 3×3 boxcar speckle-filtered, clipped strictly to Selangor/KL land) that pierces Malaysia's tropical cloud cover.
+     - **1-to-1 Map Sync & Interactive Before/After Viewer:** Connected-component clustering (`≥ 0.35 ha`, top 20 sites) synced 1-to-1 with the raster overlay, plus a clickable **Before vs. After 10m Satellite Popup** supporting **Side-by-Side** and **Draggable Swipe Slider** across both Sentinel-2 RGB and Sentinel-1 SAR (auto-defaulting cloudy pins to SAR) + direct Google Maps Satellite verification link.
+     - **2-Stage AI Suspect Triage (`POST /full/api/sat-change/ai-triage`):** Combines Stage-1 geospatial pre-scoring (OSM road access, realistic dump size, river proximity) with Stage-2 batched **Gemini Vision** visual inspection of real Before/After chips (with strict anti-hallucination cloud rules and radar-context routing for cloudy pins), auto-hiding unlikely construction/urban/cloud detections while preserving a `Hide unlikely` toggle.
 
-11. **Ask Hermes AI Assistant (`Start_Hermes_Chat.cjs`, `hermes_chat.py`, `hermes_panel.js`)**
-   - **19 read-only MCP tools** querying the local API on port `8781` (including `flood_hotspots`, `road_flood_impact`, `storm_watch_48h`, and the upgraded `flood_risk_forecast` returning live Port Klang tide & holdout verification metrics), plus clickable **Show on map** and **Visualize on map** buttons and a resizable chat window.
+11. **Unified 11-Button Dock, Dedicated `Reports & News` Card, JPS Sensor Filter, ClearType Sharpness & F5 Overview Framing** *(Updated 31 Dec 2026)*
+   - Automatic desktop-width mobile viewport (`<meta name="viewport" content="width=1024, viewport-fit=cover">`) and automatic **full Selangor/KL/Putrajaya overview framing** on fresh open / F5 reload (`dashboard_startup.js`).
+   - All **11** front-page buttons live inside one pixel-snapped centered dark-glass dock (`#selangor-main-dock`) with ClearType-crisp integer pixel fonts and responsive compact sizing:
+     `[Flood Forecast] [Storm Watch (AI)] [Storm Replay] [Live Rain Runoff · N] [Simulate Rain]` | `[Road Exposure] [3D Elevation DEM] [Flood Hotspots] [Sat Waste Scan]` | `[Reports & News · N] [Ask Hermes]`
+   - **`JPS station monitoring`** includes an **`All / Active / Stale / Offline`** sensor status filter bar and clean list height (`min(30vh, 15.2rem)`) leaving breathing room above the bottom dock.
+   - **`Reports & News` floating card (`#selangor-reports-card`):** Houses `Flood news`, `Social Media News`, `Potholes`, `Refresh news`, `Include archived history (>7d / >14d)`, and `Report Pothole` (with active layer count badge).
+   - **Fullscreen overlay preservation (`fullscreenchange`)** and gzip compression (`compress=True`) across heavy JSON/GeoJSON endpoints.
+
+12. **Ask Hermes AI Assistant (`Start_Hermes_Chat.cjs`, `hermes_chat.py`, `hermes_panel.js`)**
+   - **20 read-only MCP tools** querying the local API on port `8781` (including `satellite_change_scan` with optional Gemini Vision `ai: true`, `flood_hotspots`, `road_flood_impact`, `storm_watch_48h`, and `flood_risk_forecast`), plus clickable **Show on map** and **Visualize on map** buttons and a resizable chat window.
 
 ---
 
